@@ -103,18 +103,26 @@ void DrawPlaylistPage(const LibraryStore& store, const StoredPlaylist* playlist,
     ImGui::SetCursorPos(ImVec2(buttonX, buttonY));
     if (GhostButton("select_mode", "多选")) actions->toggleSelectMode = true;
     buttonX += ImGui::GetItemRectSize().x + 4.0f;
-    // 歌单内搜索：右对齐在按钮行末尾
+    // 歌单内搜索：右对齐在按钮行末尾。窗口变窄时按剩余空间收缩，
+    // 再窄（< 160px）就干脆不画，避免压住「多选 / 更多」按钮（缩放适配问题）。
+    float searchWidth = 0.0f;
     if (searchText != nullptr && searchCapacity > 0) {
-        const float searchWidth = 240.0f;
-        ImGui::SetCursorPos(ImVec2(infoX + infoWidth - searchWidth, buttonY + 1.0f));
-        ImGui::PushStyleColor(ImGuiCol_FrameBg, Colors::TagBg);
-        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10.0f, 7.0f));
-        ImGui::SetNextItemWidth(searchWidth);
-        ImGui::InputTextWithHint("##playlist_search", "搜索歌单内歌曲 / UP 主",
-                                 searchText, (size_t)searchCapacity);
-        ImGui::PopStyleVar();
-        ImGui::PopStyleColor();
+        const float room = infoX + infoWidth - (buttonX + 34.0f + 12.0f);
+        searchWidth = std::min(240.0f, room - 8.0f);
+        if (searchWidth < 160.0f) {
+            searchWidth = 0.0f;
+        } else {
+            ImGui::SetCursorPos(ImVec2(infoX + infoWidth - searchWidth, buttonY + 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_FrameBg, Colors::TagBg);
+            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10.0f, 7.0f));
+            ImGui::SetNextItemWidth(searchWidth);
+            ImGui::InputTextWithHint("##playlist_search", "搜索歌单内歌曲 / UP 主",
+                                     searchText, (size_t)searchCapacity);
+            ImGui::PopStyleVar();
+            ImGui::PopStyleColor();
+        }
     }
+    // 「更多」放完后若还留出搜索空间，搜索框右对齐在末尾；否则搜索已在上方隐藏
     ImGui::SetCursorPos(ImVec2(buttonX, buttonY));
     if (IconButton("page_more", Icons::MoreHoriz, 34.0f, 20.0f, Colors::Text2, false, true,
                    "更多操作")) {
@@ -185,12 +193,14 @@ void DrawPlaylistPage(const LibraryStore& store, const StoredPlaylist* playlist,
     static bool bandArmed = false;
     static bool bandActive = false;
     static ImVec2 bandStart(0.0f, 0.0f);
+    static long long bandPressSongId = -1;  // 多选：按下/松手之间记住的曲目
     if (dragScopePlaylistId != playlist->id) {
         dragScopePlaylistId = playlist->id;
         dragSongId = -1;
         dragSongActive = false;
         bandArmed = false;
         bandActive = false;
+        bandPressSongId = -1;
     }
 
     struct RowHit {
@@ -270,12 +280,9 @@ void DrawPlaylistPage(const LibraryStore& store, const StoredPlaylist* playlist,
             dragSongId = song.id;
         }
         if (selectMode) {
-            // 单击立即切换选中。旧实现把 id 记到局部变量、等松手那一帧再用，
-            // 而局部变量每帧重置 → 松手帧已经是 -1，所以单点永远选不中（多选失效的根因）。
-            if (ImGui::IsItemClicked(ImGuiMouseButton_Left)) {
-                actions->toggleSong = true;
-                actions->toggleSongId = song.id;
-            }
+            // 按下时只记录，松手时再决定：没拖动 = 切换选中，拖动了 = 框选。
+            // （旧实现用每帧重置的局部变量在松手帧判断，导致单点永远选不中。）
+            if (ImGui::IsItemClicked(ImGuiMouseButton_Left)) bandPressSongId = song.id;
         } else if (hovered && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && !dragSongActive) {
             actions->playSongId = song.id;
         }
@@ -308,7 +315,6 @@ void DrawPlaylistPage(const LibraryStore& store, const StoredPlaylist* playlist,
     const ImVec2 mouse = ImGui::GetIO().MousePos;
     const bool mouseDown = ImGui::IsMouseDown(ImGuiMouseButton_Left);
     const bool mouseReleased = ImGui::IsMouseReleased(ImGuiMouseButton_Left);
-    const bool hoveringRows = ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows);
 
     // 拖动时靠近上下边缘自动滚动（长歌单也能拖到屏幕外）
     auto autoScrollNearEdge = [&]() {
@@ -363,7 +369,12 @@ void DrawPlaylistPage(const LibraryStore& store, const StoredPlaylist* playlist,
 
     // ---------- 多选模式：按住拖动框选（类似资源管理器） ----------
     if (selectMode) {
-        if (hoveringRows && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+        // 用子窗口客户区矩形判断起手位置，不依赖 IsWindowHovered（行按钮被激活时会误判）
+        const ImVec2 listPos = ImGui::GetWindowPos();
+        const ImVec2 listSize = ImGui::GetWindowSize();
+        const bool overList = mouse.x >= listPos.x && mouse.x <= listPos.x + listSize.x &&
+                              mouse.y >= listPos.y && mouse.y <= listPos.y + listSize.y;
+        if (overList && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
             bandStart = mouse;
             bandArmed = true;
             bandActive = false;
@@ -394,9 +405,14 @@ void DrawPlaylistPage(const LibraryStore& store, const StoredPlaylist* playlist,
                 }
                 actions->setSelection = true;
                 actions->selectionIds = std::move(hits);
+            } else if (bandPressSongId >= 0) {
+                // 没拖动 = 单击：松手时切换选中
+                actions->toggleSong = true;
+                actions->toggleSongId = bandPressSongId;
             }
             bandArmed = false;
             bandActive = false;
+            bandPressSongId = -1;
         }
     }
 

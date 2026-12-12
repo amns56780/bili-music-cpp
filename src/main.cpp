@@ -243,7 +243,8 @@ int main(int argc, char** argv) {
 
     glfwMakeContextCurrent(window);
     glfwSwapInterval(1);
-    glfwSetWindowSizeLimits(window, 1000, 640, GLFW_DONT_CARE, GLFW_DONT_CARE);
+    // 最小窗口尺寸按「歌单页头部（播放全部/随机/多选/更多 + 搜索框）不打架」定
+    glfwSetWindowSizeLimits(window, 1100, 640, GLFW_DONT_CARE, GLFW_DONT_CARE);
     // 无边框窗口交给原生窗口过程：标题栏原生拖动 + 四边原生缩放（Java 版被 AWT 挡住做不到）
     Ui::InstallWindowFrame(window);
 

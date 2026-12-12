@@ -19,14 +19,28 @@ namespace {
 
 WNDPROC g_oldProc = nullptr;
 
-constexpr int kResizeBorder = 6;
+constexpr int kResizeBorder = 8;
 constexpr int kTitleBarHeight = 36;
 constexpr int kTitleBarButtonsWidth = 46 * 3;
 
 LRESULT CALLBACK WindowFrameProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
         case WM_NCCALCSIZE:
-            if (wParam != 0) return 0;  // 客户区铺满整个窗口（去掉 WS_THICKFRAME 的可视边框）
+            if (wParam != 0) {
+                // 客户区铺满整个窗口（去掉 WS_THICKFRAME 的可视边框）。
+                // 最大化时窗口会向四边各多出边框宽度，必须把客户区修正回显示器工作区，
+                // 否则最大化后内容整体偏移、边缘被裁掉一截（缩放适配问题）。
+                if (IsZoomed(hwnd) != 0) {
+                    auto* params = reinterpret_cast<NCCALCSIZE_PARAMS*>(lParam);
+                    HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                    MONITORINFO monitorInfo{};
+                    monitorInfo.cbSize = sizeof(monitorInfo);
+                    if (GetMonitorInfoW(monitor, &monitorInfo)) {
+                        params->rgrc[0] = monitorInfo.rcWork;
+                    }
+                }
+                return 0;
+            }
             break;
         case WM_NCHITTEST: {
             POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
