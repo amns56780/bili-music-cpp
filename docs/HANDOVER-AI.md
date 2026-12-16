@@ -2,7 +2,8 @@
 
 > 生成时间：2026-11-08 ｜ 当前版本：**v1.1.7**
 > 交接范围：F:/BiliMusic 下的 cpp/（主用，本机日常播放器）与 source/（Kotlin/Compose 桌面 + Android，参考实现）
-> 姊妹文档：source/HANDOVER-AI.md（Java/Kotlin 版交接，含两端共用数据与分享码契约）
+> **长期总纲（项目结构 / 约定 / 发布流程 / 历史 / 待办）：`docs/PROJECT-MASTER.md`；新 agent 入口：`AGENTS.md`**
+> 姊妹文档：source/HANDOVER.md（Kotlin/Android 旧稿 2026-11-05，部分已过时，以 PROJECT-MASTER 为准）
 > 迁移记录：项目根目录 2026-11-08 从 C 盘迁到 **F:/BiliMusic**，清理与验证见 ../MIGRATION-2026-11-08.md（本文内路径已同步更新）
 > 仓库：https://github.com/amns56780/bili-music-cpp
 > 说明：本文路径统一用 / 分隔（Windows 资源管理器里等价）。

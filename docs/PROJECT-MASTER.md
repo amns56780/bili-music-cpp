@@ -1,0 +1,156 @@
+# BiliMusic · 项目总纲（长期文档）
+
+> 最后更新：2026-12-16 ｜ 当前版本：**C++ 桌面版 v1.1.7** · **安卓版 v1.2.7**
+> 本文是**长期文档**：项目结构、约定、发布流程、历史、待办。新 agent 先读 `AGENTS.md`，再读本文。
+> 细节补充：`cpp/docs/HANDOVER-AI.md`（C++，约 26KB，含根因/证据）、`source/HANDOVER.md`（安卓旧稿 2026-11-05，只作参考）。
+> 本文在 `F:/BiliMusic/docs/PROJECT-MASTER.md`，仓库里有同步副本 `cpp/docs/PROJECT-MASTER.md` 与 `source/docs/PROJECT-MASTER.md`。改一处要同步。
+
+---
+
+## 0. 三十秒
+
+- BiliMusic = B 站音频播放器。用户日常用的是 **C++ 桌面版**（`F:/BiliMusic/cpp`）；手机用 **安卓版**（`F:/BiliMusic/source/app`）。
+- `source/` 里还有旧的 Kotlin Compose 桌面版（`source/desktop`，packageVersion 1.2.1）——历史参考实现，**不是**主力桌面端。
+- 用户数据在 `C:/Users/amns2333/.bilimusic`（**真实数据，别乱删**；与 Java 版共用）。已安装的桌面版在 `D:/bilimusic`。
+- 根目录 `F:/BiliMusic` **不是 git 仓库**；两个git仓库是 `cpp/`（bili-music-cpp）和 `source/`（bili-music）。
+
+## 1. 路径与仓库
+
+| 路径 | 是什么 | Git / 状态 |
+|---|---|---|
+| `F:/BiliMusic/cpp` | C++ 桌面版（主力） | `github.com/amns56780/bili-music-cpp`，main @ `7ed7d9e`，tag v1.1.7 |
+| `F:/BiliMusic/source` | Kotlin 仓库：`app/` 安卓、`shared/` 安卓共享层、`desktop/` 旧 Kotlin 桌面版 | `github.com/amns56780/bili-music`，origin/main @ `72f77ae`，tag v1.2.7；**本地当前检出 `fix/android-drag`** |
+| `F:/BiliMusic/AGENTS.md` | 新 agent 入口 | 本地（不入库） |
+| `F:/BiliMusic/docs/PROJECT-MASTER.md` | 本文 | 本地 + 两个仓库的 `docs/` 副本 |
+| `F:/BiliMusic/tools` | 工具链（w64devkit / cmake / nsis / 7zip）、截图点击脚本、临时测试程序 | 本地 |
+| `C:/Users/amns2333/.bilimusic` | 用户数据：playlists.json / settings.json / cache / stream-cache / cpp-app.log | 用户数据 |
+| `D:/bilimusic` | 已安装的 C++ 版（bilimusic.exe + vlc 等） | 安装目录 |
+| `F:/BiliMusic-archive/releases` | 历史安装包归档 | 本地 |
+
+**source 仓库注意**：本地 `main`（`2187466`）与 `origin/main` 已分叉（ahead 91 / behind 89），是另一条线的历史。**不要 force push，不要试图合并本地 main**。做法：从 `origin/main` 新建分支（如 `fix/android-drag`）→ 提交 → `git push origin HEAD:main`（fast-forward）。当前本地检出就是 `fix/android-drag`（= origin/main）。
+
+## 2. 当前状态（2026-12-16）
+
+### C++ 桌面版 v1.1.7（2026-12-12）
+- Release：https://github.com/amns56780/bili-music-cpp/releases/tag/v1.1.7
+- `bilimusic-cpp-setup.exe` 33,745,775 B · sha256 `58e93312e338aa138dcb77b1dadf883206e70b865ce04d3f8d6df4c07c7a70dd`
+- `bilimusic-cpp-portable-win64.zip` 63,697,123 B · sha256 `005375925cb6145d91a8606426ecd21e265f2252754d084cd0e3c4cd69b924bb`
+- 已安装到 `D:/bilimusic`；注册表 `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\bilimusic` 的 DisplayVersion = 1.1.7；`cpp-app.log` 有「bilimusic v1.1.7 启动」
+
+### 安卓版 v1.2.7（2026-12-12）
+- Release：https://github.com/amns56780/bili-music/releases/tag/v1.2.7
+- `bilimusic-1.2.7.apk` 18,416,263 B · sha256 `3794168c479aaf7080903c1f18c83aa6830fcb6955d71b92e2081b91500e3416`（versionCode 12 / versionName 1.2.7）
+- tag 指向 `72f77ae`（= origin/main）
+
+## 3. 架构速览
+
+### C++ 桌面版（cpp/）
+- C++20，CMake + MinGW-w64（`tools/w64devkit`）；Dear ImGui + GLFW 自绘全部 UI；libVLC 3.0.21 动态加载（LoadLibrary）播放；WASAPI 应用级音量；WinHTTP；NSIS 安装器；安装包内置 VLC（约 135 MB）。
+- 关键文件：
+  - `src/app/App.{h,cpp}` ≈4.5k 行：业务逻辑、弹窗、快捷键（God object）
+  - `src/ui/PlaylistPage.cpp`：歌单页（行渲染、多选/框选、拖动排序、右键菜单、头部布局）
+  - `src/ui/`：Sidebar / PlayBar / TitleBar / WindowFrame（无边框窗口 WM_NCHITTEST / WM_NCCALCSIZE）/ Components / Theme / Icons / ImageCache
+  - `src/media/VlcEngine.*`、`AppVolume.*`（多会话音量）、`AudioSpectrum.*`
+  - `src/data/LibraryStore.*`：playlists.json 读写、撤销快照
+  - `src/bili/BiliService.*`、`src/net/HttpClient.*`
+  - `src/main.cpp`：主循环（glfwPollEvents → app.tick() → app.draw() → ImGui render → glViewport → swap）；窗口最小 1100×640（glfwSetWindowSizeLimits）
+  - `CMakeLists.txt` 的 `project(bilimusic_cpp VERSION x.y.z)` 是**版本唯一来源**
+- 构建：`cd F:/BiliMusic/cpp; powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build.ps1` → `build/bilimusic.exe`
+- 打包：`scripts/package.ps1` → `build/dist/bilimusic-cpp-setup.exe` + `bilimusic-cpp-portable-win64.zip`（自检 + 冒烟）
+- 安装：`build/dist/bilimusic-cpp-setup.exe /S "/D=D:/bilimusic"`；或停进程 `bilimusic` → 备份旧 exe 为 `bilimusic.exe.bak-YYYYMMDD-HHMM` → Copy-Item 新 exe → 启动
+- 日志：`C:/Users/amns2333/.bilimusic/cpp-app.log`
+
+### 安卓版（source/app + shared）
+- Kotlin + Jetpack Compose Material3 + Hilt + KSP；Gradle 8.9；`JAVA_HOME` 用 JDK 17/21。
+- 构建：`cd F:/BiliMusic/source; .\gradlew.bat assembleRelease --console=plain` → `app/build/outputs/apk/release/app-release.apk`（release 用 debug 签名，可直接安装）。
+- 版本：`app/build.gradle.kts` 的 `versionCode` / `versionName`。
+- 相关界面：`ui/playlist/PlaylistListScreen.kt`（歌单列表，长按拖动排序）、`ui/playlist/PlaylistDetailScreen.kt`（歌单内曲目）。
+
+### 共享数据
+- Java 桌面 / C++ 共用 `C:/Users/amns2333/.bilimusic/playlists.json`（C++ 直接读写）；歌单分享码 `bm://pl/v1/...` 安卓也能识别。
+
+## 4. 版本与发布流程
+
+- 版本号规则：C++ 用「逢十进一」（1.1.9 之后是 1.2.0，不写 1.1.10）；安卓 versionCode 每次 +1。
+- **C++ 发版**：改 `CMakeLists.txt` 版本 + `README.md` 加一节 + `docs/HANDOVER-AI.md` 版本行 → `scripts/package.ps1`（background job，5–10 分钟）→ `git commit`（`chore(release): x.y.z —— …`）→ **push main** → `git tag vX` → push tag → `gh release create vX -R amns56780/bili-music-cpp --title "…" --notes-file … setup.exe zip` → 本机安装并验证 DisplayVersion + 启动日志。
+- **安卓发版**：改 `app/build.gradle.kts` versionCode/versionName → `gradlew assembleRelease` → 提交（在 origin/main 的分支上）→ push main → tag v1.2.x → push tag → `gh release create v1.2.x -R amns56780/bili-music --notes-file … bilimusic-1.2.x.apk`。
+- **2026-12-12 的教训**：`gh release create vX` 如果 main 还没推到远端，它会拿**远端旧 HEAD** 建 tag（v1.1.7 第一次就指到了 486029e）。正确顺序：**先 push main、本地打好 tag、push tag，再 gh release**；建完用 `git ls-remote origin refs/tags/vX` 或 `git rev-parse vX^{commit}` 核对。若错了：`gh release delete vX -R … --yes --cleanup-tag` → 在正确 commit 上 `git tag -f -a vX` → push tag → 再建 release。
+- **网络/代理**：GitHub 要走代理；系统代理会变（2026-12-12 从 `127.0.0.1:65532` 变为 `127.0.0.1:65533`）。`cpp` 仓库 local git config 里还写着旧端口 65532 → push 会失败；用 `git -c http.proxy=http://127.0.0.1:65533 push …`（端口按当时实际）。查当前代理：`reg query "HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings" /v ProxyServer`。`gh` 走系统代理一般直接可用；直连连 GitHub 不稳。
+- **不要主动发版**：用户说「攒一攒」「先不发」就只提交/安装，不问不发；发版要么用户说，要么先问。
+- 发布前先跑 `package.ps1` 的冒烟自检，看输出 `[ok] exe/installer version`。
+
+## 5. 硬约定（来自用户，优先遵守）
+
+1. 用户说「桌面端」= C++ `cpp/`；「手机端/安卓」= `source/app`。**别改错平台**（曾误改安卓被要求撤回）。
+2. 不要动用户数据（`~/.bilimusic`）；测试前先备份 `playlists.json`。
+3. 中文 UI / 日志 / 注释 / 提交信息。
+4. 「桌面端不必全部用 C++」——用户 2026-12-12 原话：只是想减小性能开销，有的地方用别的方式更好也可以集百家之长。原则：热路径保持 C++（渲染、播放、音量、线程），其它按合适性选。
+5. 不要恢复 7z SFX 打包（曾被卡巴斯基删文件）→ 用 NSIS。
+6. 不 force push；不合并分叉的 source 本地 main。
+7. 发版要 bump 版本（用户会看 DisplayVersion / 版本号）。
+8. 改 `D:/bilimusic` 的 exe 之前先备份；停进程再拷。
+9. 验证要用证据（截图 / 日志 / 哈希）；没实测就明说没实测。
+
+## 6. 测试方法论与坑
+
+- 桌面 UI 自动化（`F:/BiliMusic/tools/*.ps1`）：窗口矩形用 GetWindowRect，截图 CopyFromScreen，点击用 mouse_event；坐标是窗口相对。
+- **桌面是用户在实时使用的共享桌面**：聊天窗/浏览器会盖住播放器，点击会落到别的窗口。先 `WindowFromPoint` 确认，或把播放器 SetWindowPos 到屏幕右侧空白区（屏幕 2560×1440）。
+- `SetForegroundWindow` 不一定生效。常用组合：ShowWindow + 模拟按一下 Alt 键 + SetWindowPos(HWND_TOPMOST) → SetForegroundWindow → SetWindowPos(HWND_NOTOPMOST)；或者先点一次窗口内空白处激活再操作。
+- `PostMessage` 发 WM_LBUTTONDOWN / WM_MOUSEMOVE 对 GLFW/ImGui **不生效**，别用。
+- 每次只做一小段动作并截图；sleep > 5s 会被 PTC 拒（用 background job 或短 sleep）。
+- 发生过测试拖错把歌单顺序改了 → **Ctrl+Z 可撤销**（App 有 undo）。
+- 日志：`C:/Users/amns2333/.bilimusic/cpp-app.log`。
+- 音量诊断：`F:/BiliMusic/tools/tmp/sessdump.exe`、twosess_test.exe、dupsess_test.exe。
+- 安卓本机没模拟器：`assembleRelease` 构建 + aapt 验证版本；真机验证靠用户。aapt 在 `%LOCALAPPDATA%\Android\Sdk\build-tools\...`。
+
+## 7. 变更编年史（近期）
+
+### C++ 桌面版
+- v1.1.5（2026-11-12）：沉浸播放页 / 拖动排序 / 框选多选。
+- **v1.1.6（2026-11-27，commit 486029e）**：
+  - 沉浸音量条：悬停展开动画、hover 桥、延迟收起；滚轮只在音量区生效（fb54a88）
+  - 暂停时切输出设备不再自动起播，进度保留（6f5c553）
+  - 多会话音量：同设备全部会话写入 + 每 2 秒核对（c14db9a、a0c0f71）；目标设备离线时兜底绑定实际出声会话（f6c4a25）
+  - 多选单击选不中：根因 `pendingToggleId` 是每帧重置的局部变量（按下记、松手用 → 松手帧已是 -1）；改为按下即切换（7cb814f）；新增单曲右键菜单：播放 / 多选 / 从歌单删除（确认弹窗）
+- **v1.1.7（2026-12-12，commit 7ed7d9e）**：
+  - 框选重写：不用 `IsWindowHovered`（行按钮 ActiveId 时误判），用子窗口客户区矩形判断起手；松手统一判定（无拖动=切换选中，有拖动=框选）；`bandPressSongId` 改 static
+  - 窗口：`WM_NCCALCSIZE` 最大化时把客户区修正到显示器工作区；最小窗口 1000×640 → 1100×640；窄窗口搜索框按剩余空间收缩（≥160px，不够隐藏）不再压按钮；缩放热区 6px → 8px
+- 更早：v1.1.4 换曲瞬间音量变大；v1.1.3 撤销；v1.1.2 扫描本地音乐写错歌单；v1.1.1 输出设备切换；v1.1.0。
+
+### 安卓版
+- v1.2.2 随机播放起点 / 下载前确认；v1.2.3 拖动排序 / 框选 / 合集时长；v1.2.4 合集文字竖排；v1.2.5 单曲拖动误触/无反馈/不可撤销；v1.2.6 单曲拖动跟手预览、松手落位。
+- **v1.2.7（2026-12-12，commit 72f77ae）**：歌单列表拖动「鬼畜闪动」→ 拖动时只跟手（卡片 zIndex 置顶 + 1.04 缩放），**松手按落点一次性移动**（不再每帧 reorder 并清零位移导致两张卡片互踢）。
+
+## 8. 已知问题与待办
+
+1. **v1.1.7 的框选 / 缩放修复用户尚未确认**（2026-12-16 用户未反馈）。当时自动化点击被桌面窗口遮挡，没能实测到。若用户再说框选不行：在 PlaylistPage 的 bandArmed/bandActive/rowHits 处加日志排查。
+2. **v1.2.7 安卓拖拽修复未在真机确认**（构建 + aapt 版本验证过）。
+3. `source/HANDOVER.md` 是 2026-11-05 旧稿（写 v1.2.1，远端写成 bili-music-android）→ 只作历史参考，以本文 / 代码为准。文首已加过期提示。
+4. `source` 本地 main 分叉（ahead 91 / behind 89），当前检出 `fix/android-drag`（= origin/main）。本地 main 上另一条线的提交是否合并由用户决定。
+5. 旧 Kotlin 桌面版 `source/desktop` 仍是 1.2.1，不作为桌面主线。
+6. 根目录 `README.md` 已于 2026-12-16 重写（此前是 11-08 的旧版）。
+7. `cpp/docs/HANDOVER-AI.md` 是 C++ 详细交接（含多会话音量等根因）；`cpp/docs/ROADMAP.md` 是早期规划。
+
+## 9. 新 agent 30 分钟上手清单
+
+1. 读 `AGENTS.md` → 本文 → `cpp/docs/HANDOVER-AI.md`（至少前 2 节）。
+2. `git -C F:/BiliMusic/cpp log --oneline -8`；`git -C F:/BiliMusic/source log --oneline -5`；看版本（CMakeLists.txt / build.gradle.kts）。
+3. 构建 C++（build.ps1）→ 跑 `build/bilimusic.exe` 或看 `D:/bilimusic` 是否在运行。
+4. 改东西前：确认平台；备份数据；改完 build → install → 验证（日志 / 截图）。
+5. 发版走 §4 流程（bump 版本 + commit + push main + tag + gh release）。
+6. 不确定的（要不要发版、改哪个平台）问用户。
+
+## 10. 文档索引
+
+| 文档 | 内容 |
+|---|---|
+| `AGENTS.md` | 入口、铁律、常用命令 |
+| 本文 | 长期总纲 |
+| `cpp/docs/HANDOVER-AI.md` | C++ 细节（架构 / 接口 / 根因记录） |
+| `cpp/docs/ROADMAP.md` | 早期功能规划 |
+| `source/HANDOVER.md` | 安卓旧交接（2026-11-05，过期） |
+| `MIGRATION-2026-11-08.md` | 11-08 从 C 盘迁到 F 盘 |
+| `HANDOVER-CPP.md` / `HANDOVER-JAVA.md` | 2026-11-05 旧交接稿（历史） |
+| `cpp/README.md` | C++ 用户向说明 + 各版本更新 |
+| `source/README.md` | 安卓说明 |
+| `tools/release-notes-v1.1.7.md` / `v1.2.7.md` | 最近两次 release notes |
