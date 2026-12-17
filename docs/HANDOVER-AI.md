@@ -309,19 +309,21 @@ sourceType 语义：FAV（收藏夹）/ TOVIEW（稍后再看）/ UPLOAD（UP主
 
 ## 10. 已知问题与建议下一步
 
+> 本节主体写于 2026-11-08；与 v1.1.8 冲突的已就地修正，最新交互改动见 §13。
+
 已知小问题：
 
 - 撤销栈**只在内存**，重启即清空；没有 redo（Ctrl+Shift+Z）。
 - 撤销是整份快照，歌多时每步几十 KB，20 步上限；不影响正确性。
 - 扫描本地音乐无增量提示；重复文件按 localPath 去重，换路径会重复。
 - 「从歌单视频选封面」需要歌单里至少一首带封面的曲目；老数据要手动点一次「补全缺失封面」。
-- 歌单列表与曲目表都没有手动拖拽排序。
+- ~~歌单列表与曲目表都没有手动拖拽排序。~~ v1.1.5 起已有拖拽排序；v1.1.8 加入跟手浮卡、空槽与边缘变速滚动。
 - 沉浸式页（openImmersive）已实现但与播放状态耦合深，改动小心。
 
 建议优先级（用户可能提）：
 
 1. Ctrl+Shift+Z 重做 / 撤销栈持久化到 undo.json。
-2. 歌单内拖拽排序（sortOrder 字段已就绪，缺 UI + LibraryStore::reorderSongs()）。
+2. ~~歌单内拖拽排序（sortOrder 字段已就绪，缺 UI + LibraryStore::reorderSongs()）。~~ 已完成：v1.1.5 拖动排序；v1.1.8 浮卡 + 边缘滚动。
 3. 批量添加单曲（一次粘贴多个 BV / 从一段文本提取所有 BV）。
 4. 下载管理页（已下曲目、重下、打开目录）。
 5. 播放缓存上限设置（当前无上限，cache/ 会一直涨）。
@@ -349,3 +351,38 @@ sourceType 语义：FAV（收藏夹）/ TOVIEW（稍后再看）/ UPLOAD（UP主
 4. 看 src/app/App.h 的成员（AsyncEvent、UndoEntry、设备观察相关），再粗读 App.cpp 的 startOnlinePlayFor / checkTrackEnd / finishImport / applyOutputDevice / undoLastOperation —— 覆盖 80% 日常改动面。
 5. 改网络/下载相关代码前先回看第 7 节坑 1（8 MiB）。
 6. 发版照 3.2 抄。
+
+---
+
+## 13. 2026-12 桌面端交互优化（v1.1.8）
+
+> 只列这次新增的入口与坑；背景、用户决定、完整验证见 `docs/PROJECT-MASTER.md` §11，release notes 见 `../../tools/release-notes-v1.1.8.md`。
+
+### 13.1 新文件 / 入口
+
+- `src/ui/DragScroll.h`：纯函数 `Ui::DragScroll::ScrollVelocity` / `ScrollDelta`。56px 热区、速度上限 900px/s、深度平方变速、`dt` 封顶 0.05s；正值为向列表末尾滚。`PlaylistPage.cpp`（拖动 + 框选）与 `Sidebar.cpp` 共用。独立测试 `tests/drag_scroll_test.cpp`。
+- `ui/PlaylistPage.h` 的 `PlaylistPageActions` 新增 `nudgeSong / nudgeSongId / nudgeSongDelta`、`undoLast`。`PlaylistPage.cpp` 新增：右键「上移一位 / 下移一位」、悬停 Alt+↑↓、page_menu「撤销上一步（Ctrl+Z）」。
+- `App.cpp`：`pageActions.nudgeSong`（完整歌单找 fromIndex；-1 传 from-1，+1 传 from+2——底层 newIndex 是「插到第几行前」）、`pageActions.undoLast` → `undoLastOperation()`、Esc 退多选、搜索过滤时 reorder 索引映射到完整歌单。
+- `data/LibraryStore.cpp`：`moveSongWithinPlaylist` / `movePlaylist` 先把删源后的 `target` 归一化，再判 `target == from` → false（原位或原位下一条均为 no-op，不押空撤销点）。
+
+### 13.2 ImGui 拖动绘制约定
+
+- 拖动开始（`IsItemActive` + `IsMouseDragging(...,6px)`）时记 `dragGrabOffsetY = mouse.y - itemRect.min.y`，松手清。
+- 行循环画完后，用同一个 child window drawlist：原行矩形覆盖为 `Colors::Bg`（曲目页）/ `Colors::BgSide`（侧栏）+ Divider 边框 = 空槽；在 `mouse.y - dragGrabOffsetY` 画 rowWidth 宽的浮卡（`Colors::Active`、Brand 边框、下移 4px 阴影）；插入线保留。
+- 不能用外层窗口 drawlist（会被 child 裁掉或漏到表头上）。侧栏浮卡里用 `CoverImage` 画封面。
+- 滚动量用 `DragScroll::ScrollDelta(mouse.y, winTop, winBottom, io.DeltaTime)`；`winTop/winBottom` 必须是当前 child window（`##song_rows` / `##playlist_list`）的 pos/size。`SetScrollY` 要 clamp 到 0..`GetScrollMaxY()`。
+
+### 13.3 容易踩的坑
+
+- **搜索过滤排序**：`currentSongs()` 返回过滤后的列表，拖动索引是过滤后下标；`moveSongWithinPlaylist` 要整表插入下标。App 已用 `visible[targetIndex]->id` 找 `store_.songsOf(...)` 的完整索引；末尾是最后一首可见曲目的完整索引 +1。以后改过滤排序必须保留这一层。
+- **下移传 from+2**：底层在 from<target 时会先 --target；传 from+1 会变回原位。
+- **Alt+方向键冲突**：全局 ←/→ 是快退/快进 3 秒，两处 seek 判定已加 `!io.KeyAlt`；nudge 还要 `!dragSongActive`，防拖放与 nudge 同帧触发。
+- **空撤销点**：`pushUndo` 在 move 之前；move 返回 false 必须 `undoStack_.pop_back()`。
+- **状态清理**：删掉纯成功 `setStatus("已…")` 后，若前文是「正在验证…」这类临时句，成功回调要 `setStatus("")`（登录/退出已这样做），否则状态栏会停在旧提示；错误/异步进度/路径/数量说明要留。
+
+### 13.4 验证入口（2026-12-17）
+
+- `scripts/build.ps1` → `build/bilimusic.exe`；`scripts/package.ps1` → `build/dist/bilimusic-cpp-setup.exe` + `bilimusic-cpp-portable-win64.zip`（含自检+冒烟）。
+- 安装：`build/dist/bilimusic-cpp-setup.exe /S "/D=D:/bilimusic"`；验证 `HKCU\...\Uninstall\bilimusic` 的 DisplayVersion 与 `cpp-app.log` 的启动行。
+- v1.1.8 实测：DisplayVersion 1.1.8，`bilimusic v1.1.8 启动` 日志；package 自检 374 payload files、startup 1004ms、Working Set 212.9MB；g++ 单测通过。
+- **未做**：真窗口人工操作验收（浮卡、边缘滚动、Esc、Alt+↑↓ 的真实手感）。

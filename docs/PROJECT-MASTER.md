@@ -128,10 +128,11 @@
 1. **v1.1.7 的框选 / 缩放修复用户尚未确认**（2026-12-16 用户未反馈）。当时自动化点击被桌面窗口遮挡，没能实测到。若用户再说框选不行：在 PlaylistPage 的 bandArmed/bandActive/rowHits 处加日志排查。
 2. **v1.2.7 安卓拖拽修复未在真机确认**（构建 + aapt 版本验证过）。
 3. `source/HANDOVER.md` 是 2026-11-05 旧稿（写 v1.2.1，远端写成 bili-music-android）→ 只作历史参考，以本文 / 代码为准。文首已加过期提示。
-4. `source` 本地 main 分叉（ahead 91 / behind 89），当前检出 `fix/android-drag`（= origin/main）。本地 main 上另一条线的提交是否合并由用户决定。
+4. `source` 本地 main 分叉（ahead 91 / behind 91），当前检出 `fix/android-drag`（= origin/main）。本地 main 上另一条线的提交是否合并由用户决定。
 5. 旧 Kotlin 桌面版 `source/desktop` 仍是 1.2.1，不作为桌面主线。
 6. 根目录 `README.md` 已于 2026-12-16 重写（此前是 11-08 的旧版）。
 7. `cpp/docs/HANDOVER-AI.md` 是 C++ 详细交接（含多会话音量等根因）；`cpp/docs/ROADMAP.md` 是早期规划。
+8. **v1.1.8 / v1.3.0 的交互改进还没做人工验收**：Android 无真机（构建+29 单测+aapt），桌面只过了构建/打包自检/启动冒烟/单测；手感与 TalkBack 仍需用户确认。详见 §11.6。
 
 ## 9. 新 agent 30 分钟上手清单
 
@@ -148,6 +149,7 @@
 |---|---|
 | `AGENTS.md` | 入口、铁律、常用命令 |
 | 本文 | 长期总纲 |
+| 本文 §11 | 2026-12 双端交互优化与发版全过程：标准、用户决定、实现、验证、遗留 |
 | `cpp/docs/HANDOVER-AI.md` | C++ 细节（架构 / 接口 / 根因记录） |
 | `cpp/docs/ROADMAP.md` | 早期功能规划 |
 | `source/HANDOVER.md` | 安卓旧交接（2026-11-05，过期） |
@@ -156,3 +158,78 @@
 | `cpp/README.md` | C++ 用户向说明 + 各版本更新 |
 | `source/README.md` | 安卓说明 |
 | `tools/release-notes-v1.1.8.md` / `v1.3.0.md` | 最近两次 release notes |
+
+
+---
+
+## 11. 2026-12 双端交互优化与发版记录
+
+> 记录：2026-12-17。对应发布：安卓 **v1.3.0**（`91672d0`）、C++ 桌面 **v1.1.8**（`ff9a9e3`）。
+> 这一节把「用户要什么 → 我们怎么判断 → 用户怎么拍板 → 改了什么 → 怎么验证 → 还剩什么」留档；细节 release notes 在 `tools/release-notes-v1.1.8.md` / `v1.3.0.md`。
+
+### 11.1 标准
+
+用户原始要求（2026-12-16）：安卓端交互要更符合人类直觉，例如单曲在歌单内拖动时屏幕不会自动滑动；也不要在每次操作后弹一条白色提示框，而应让反馈「无形但让人明白生效」。次日又说「按照这个标准，再优化一下电脑端的吧」，并要求主动发现其它问题，但**改进前先发问答征求意见**。
+
+落地成 5 条：
+
+1. **结果就是回执**：界面已经变了（行移动、标题变了、计数变了）就不发成功 Snackbar / 状态回执；错误、校验、需要解释的数量（重复跳过）或路径保留提示。
+2. **直接操作**：被拖的行跟手变成浮起卡片，落点看得见（空槽 / 插入线）；拖动中不写库，松手提交。
+3. **连续但安静**：靠近边缘平滑变速滚动；触觉只在抓起 / 越行 / 落位；不能只依赖触觉或动画。
+4. **可逆 / 有替代**：撤销有可见入口，不只藏在快捷键；不用拖着也能上移 / 下移。
+5. **先问再扩大**：未点名的问题先列证据、影响、建议，选项问答后才改；未选中的不动。
+
+设计依据：M3 Snackbar guidelines（低优先级、临时、不中断）；Apple HIG Drag and drop（连续反馈、优先允许撤销、提供替代方式）；NN/g drag-drop（抓起 + 落点预览）；WCAG 2.5.7 Dragging Movements（拖动必须有单指针替代）；M3 easing/duration；Reorderable（边缘滚动速度随距离、animateItem）。
+
+### 11.2 过程与用户决定
+
+- **12-16 安卓**：先审代码 → 旧滚动用 `130f` 原始像素阈值、每帧固定 16px、忽略 `scrollBy` 返回值；`itemBounds` 不清，边界会漂；`showSnackbar` 串行排队把成功提示越积越多；撤销还是索引反推。给方案并问了三件事，用户选：**P0+P1 一起做**、**撤销放 ⋮ 菜单 + TalkBack 动作**、**长按手势保持现状**（长按整行=多选，长按把手=拖动；把手热区 32→48dp）。
+- **12-16 追加 7 项**，用户全选：返回键先退框选/多选、0 选中性文案、重复添加留在弹窗、空歌单文案去掉「下一阶段」、选中行底色、下载进度无障碍文案、其它页面成功 Snackbar 清理。
+- **12-17 桌面**：按同一标准审 `cpp/` → 旧滚动为 44/36px 固定线性步长且按帧加，不是按时间；拖动仅有原行变亮+插入线；排序后写 `setStatus("已调整…")`；撤销只有隐藏的 Ctrl+Z。额外 5 项也用户全选：搜索过滤时排序落点、空撤销、Esc 退多选、选中行底色、其余成功状态清理。
+- **版本与发版**：安卓 12-16 先从 `1.2.7/12` 改到 `1.3.0/13`；桌面 12-17 按递增规则 `1.1.7 → 1.1.8`。之后双端分别跑 build / package / test，按「push main → 本地 tag → push tag → gh release create」顺序发布，再补文档提交。
+- **语言/工具**：R1 约定语言不设限；这轮使用现有 Kotlin/Compose + C++20/ImGui，没有为“混语言”而换实现。
+
+### 11.3 安卓 v1.3.0 改了什么
+
+- 新 `app/src/main/java/com/bilimusic/app/ui/components/EdgeAutoScroll.kt`：56dp 上下热区，速度 `700×depth² dp/s`，按帧时间积分，按 `scrollBy` 实际消费量补偿；指针在列表外不滚。曲目拖动、框选、歌单列表拖动共用。
+- 新 `ui/playlist/SongDragMath.kt`：`previewDragSongs`（拖动期间只改显示顺序，不写库）、`orderSongsByPendingIds`、`dragTargetIndexFor`。
+- `PlaylistDetailScreen.kt`：拖动跟手浮起 1.03 倍 / 6dp 阴影、空槽占位、邻行 `animateItem` 180ms；落定后 `pendingOrderIds` 保持乐观顺序，等 DB Flow 回来后清掉；把手 48dp；返回键先退出（BackHandler）；选中行主题色底；下载进度环加内容描述。
+- `PlaylistDetailViewModel.kt`：`LastSongMove` 按歌曲 id 存 beforeIds / afterIds；`moveSong(songId,toIndex)`、`moveSongBy`、`undoLastMove()`；成功 Message 删除，错误/重复/跳过保留；`SongAdded` 事件让新曲滚入视野并高亮 600ms；同屏同时只保一条 Snackbar（新条 dismiss 旧条）。
+- 其它页面：`PlaylistListViewModel`、`SettingsViewModel`、`ImportViewModel`、`LocalMusicViewModel`、`EpisodeSelectionViewModel`、`LoginScreen` 的纯成功 Snackbar 清理；`SettingsScreen` 缓存上限副标题补「重启 App 后生效」。
+- 验证：`:app:testDebugUnitTest` 29/29 通过（新增 `EdgeAutoScrollTest` 5 项、`SongDragMathTest` 7 项）；`assembleRelease` 成功；aapt：`versionName='1.3.0' versionCode='13'`；APK 18,432,647 B，sha256 `5A31D97E…E3E39201`。
+
+### 11.4 C++ v1.1.8 改了什么
+
+- 新 `cpp/src/ui/DragScroll.h`（纯函数）+ `cpp/tests/drag_scroll_test.cpp`：56px 热区、900px/s 上限、距离平方速度、`min(dt,0.05s)`。`PlaylistPage.cpp` 和 `Sidebar.cpp` 共用。
+- 拖动视觉：记 `dragGrabOffsetY`；原行在 child drawlist 上、画成空槽；浮卡跟鼠标画在最上层（曲目：标题/UP主/时长；侧栏：标题/来源/数量）；保留插入线。替换原来的「原行变亮」提示。
+- 替代操作：曲目右键「上移一位（Alt+↑）/ 下移一位（Alt+↓）」；悬停时也可按 Alt+↑/↓；「更多操作」里新增「撤销上一步（Ctrl+Z）」。
+- `App.cpp`：删掉排序成功的状态栏回执，清掉一批纯成功 `setStatus`（新建/重命名/删除/封面/添加/登录/退出），保留数量/路径/进度/错误/解释；Esc 先退多选。
+- 修复：搜索过滤时把过滤列表的落点用曲目 id 映射回整张歌单的完整索引（末尾落到最后可见曲目之后）；`LibraryStore::moveSongWithinPlaylist` / `movePlaylist` 先归一化删后索引再判空 —— 原位或原位下一条返回 false，不押空撤销点。
+- 验证：`scripts/build.ps1` 成功；`scripts/package.ps1` 自检（exe/installer 1.1.8，payload 374 files）、冒烟 1004ms / 212.9MB；`drag_scroll_test` 通过；NSIS 装到 D:/bilimusic，DisplayVersion 1.1.8、filever 1.1.8.0、日志「bilimusic v1.1.8 启动」。
+
+### 11.5 发布产物
+
+- 安卓 v1.3.0：https://github.com/amns56780/bili-music/releases/tag/v1.3.0 — `bilimusic-1.3.0.apk` 18,432,647 B，sha256 `5A31D97E031649C8AFCC49A90DB18D0CD63EC4E5B2E5149870A25390E3E39201`；tag → `91672d0`；main 文档同步后 `97ef0c8`。
+- 桌面 v1.1.8：https://github.com/amns56780/bili-music-cpp/releases/tag/v1.1.8 — `bilimusic-cpp-setup.exe` 33,750,887 B，sha256 `E9B2D99E2B9BD3983BCB26C56081663F4F6B2C17664467BF001D6CDA81FC113E`；`bilimusic-cpp-portable-win64.zip` 63,700,872 B，sha256 `DE3BB46DA526733156ABFDF99EC2D3F9070441E8B9F1AEDD038D3B1D49D54BEF`；tag → `ff9a9e3`；main 文档同步后 `a23bad0`。
+- GitHub 的 asset digest 与本地 sha256 一致；两个 Release 都是 Latest；`D:/bilimusic` 已安装 1.1.8。完整 notes / 校验和在 `tools/release-notes-v1.1.8.md` / `v1.3.0.md`。
+
+### 11.6 尚未验证 / 注意事项
+
+- **安卓没真机验收**：`adb devices` 当时为空；29 个单测只覆盖滚动速度 / 落点纯函数，拖动跟手、落位动画、TalkBack、返回键是编译 + 静态检查。
+- **桌面没人工窗口验收**：只做了构建、打包自检、启动冒烟、纯函数单测；滚动手感、浮卡、Esc、Alt+↑↓ 需在真窗口确认。
+- ImGui 没有系统级读屏语义；桌面给的是键盘 / 菜单替代（不等于屏幕阅读器）。安卓用了 `announceForAccessibility`（不是 `liveRegion`）。
+- 历史遗留：`source` 本地 main 与 origin/main 已分叉（ahead 91 / behind 91），不合并；v1.1.7 / v1.2.7 的旧修复也仍待用户确认。
+- 撤销：安卓是最后一笔内存快照（一层），桌面 Ctrl+Z 是 20 步整份快照、没有 redo。后续可选：多步 Undo/Redo、完整无障碍层。
+
+### 11.7 复核命令
+
+    cd F:/BiliMusic/source
+    .\gradlew.bat :app:testDebugUnitTest
+    .\gradlew.bat :app:assembleRelease
+    # aapt dump badging 看 versionName 1.3.0 / versionCode 13
+
+    cd F:/BiliMusic/cpp
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build.ps1
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1
+    g++ -std=c++20 -O0 -I src tests/drag_scroll_test.cpp -o tests/drag_scroll_test.exe && tests/drag_scroll_test.exe
+
