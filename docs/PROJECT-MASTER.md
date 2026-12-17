@@ -1,6 +1,6 @@
 # BiliMusic · 项目总纲（长期文档）
 
-> 最后更新：2026-12-16 ｜ 当前版本：**C++ 桌面版 v1.1.7** · **安卓版 v1.2.7**
+> 最后更新：2026-12-17 ｜ 当前版本：**C++ 桌面版 v1.1.8** · **安卓版 v1.3.0**
 > 本文是**长期文档**：项目结构、约定、发布流程、历史、待办。新 agent 先读 `AGENTS.md`，再读本文。
 > 细节补充：`cpp/docs/HANDOVER-AI.md`（C++，约 26KB，含根因/证据）、`source/HANDOVER.md`（安卓旧稿 2026-11-05，只作参考）。
 > 本文在 `F:/BiliMusic/docs/PROJECT-MASTER.md`，仓库里有同步副本 `cpp/docs/PROJECT-MASTER.md` 与 `source/docs/PROJECT-MASTER.md`。改一处要同步。
@@ -18,8 +18,8 @@
 
 | 路径 | 是什么 | Git / 状态 |
 |---|---|---|
-| `F:/BiliMusic/cpp` | C++ 桌面版（主力） | `github.com/amns56780/bili-music-cpp`，main @ `7ed7d9e`，tag v1.1.7 |
-| `F:/BiliMusic/source` | Kotlin 仓库：`app/` 安卓、`shared/` 安卓共享层、`desktop/` 旧 Kotlin 桌面版 | `github.com/amns56780/bili-music`，origin/main @ `72f77ae`，tag v1.2.7；**本地当前检出 `fix/android-drag`** |
+| `F:/BiliMusic/cpp` | C++ 桌面版（主力） | `github.com/amns56780/bili-music-cpp`，main @ `ff9a9e3`，tag v1.1.8 |
+| `F:/BiliMusic/source` | Kotlin 仓库：`app/` 安卓、`shared/` 安卓共享层、`desktop/` 旧 Kotlin 桌面版 | `github.com/amns56780/bili-music`，origin/main @ `91672d0`，tag v1.3.0；**本地当前检出 `fix/android-drag`** |
 | `F:/BiliMusic/AGENTS.md` | 新 agent 入口 | 本地（不入库） |
 | `F:/BiliMusic/docs/PROJECT-MASTER.md` | 本文 | 本地 + 两个仓库的 `docs/` 副本 |
 | `F:/BiliMusic/tools` | 工具链（w64devkit / cmake / nsis / 7zip）、截图点击脚本、临时测试程序 | 本地 |
@@ -27,20 +27,20 @@
 | `D:/bilimusic` | 已安装的 C++ 版（bilimusic.exe + vlc 等） | 安装目录 |
 | `F:/BiliMusic-archive/releases` | 历史安装包归档 | 本地 |
 
-**source 仓库注意**：本地 `main`（`2187466`）与 `origin/main` 已分叉（ahead 91 / behind 89），是另一条线的历史。**不要 force push，不要试图合并本地 main**。做法：从 `origin/main` 新建分支（如 `fix/android-drag`）→ 提交 → `git push origin HEAD:main`（fast-forward）。当前本地检出就是 `fix/android-drag`（= origin/main）。
+**source 仓库注意**：本地 `main`（`2187466`）与 `origin/main` 已分叉（ahead 91 / behind 91），是另一条线的历史。**不要 force push，不要试图合并本地 main**。做法：从 `origin/main` 新建分支（如 `fix/android-drag`）→ 提交 → `git push origin HEAD:main`（fast-forward）。当前本地检出就是 `fix/android-drag`（= origin/main）。
 
-## 2. 当前状态（2026-12-16）
+## 2. 当前状态（2026-12-17）
 
-### C++ 桌面版 v1.1.7（2026-12-12）
-- Release：https://github.com/amns56780/bili-music-cpp/releases/tag/v1.1.7
-- `bilimusic-cpp-setup.exe` 33,745,775 B · sha256 `58e93312e338aa138dcb77b1dadf883206e70b865ce04d3f8d6df4c07c7a70dd`
-- `bilimusic-cpp-portable-win64.zip` 63,697,123 B · sha256 `005375925cb6145d91a8606426ecd21e265f2252754d084cd0e3c4cd69b924bb`
-- 已安装到 `D:/bilimusic`；注册表 `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\bilimusic` 的 DisplayVersion = 1.1.7；`cpp-app.log` 有「bilimusic v1.1.7 启动」
+### C++ 桌面版 v1.1.8（2026-12-17）
+- Release：https://github.com/amns56780/bili-music-cpp/releases/tag/v1.1.8
+- `bilimusic-cpp-setup.exe` 33,750,887 B · sha256 `E9B2D99E2B9BD3983BCB26C56081663F4F6B2C17664467BF001D6CDA81FC113E`
+- `bilimusic-cpp-portable-win64.zip` 63,700,872 B · sha256 `DE3BB46DA526733156ABFDF99EC2D3F9070441E8B9F1AEDD038D3B1D49D54BEF`
+- 已安装到 `D:/bilimusic`；注册表 `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\bilimusic` 的 DisplayVersion = 1.1.8；`cpp-app.log` 有「bilimusic v1.1.8 启动」
 
-### 安卓版 v1.2.7（2026-12-12）
-- Release：https://github.com/amns56780/bili-music/releases/tag/v1.2.7
-- `bilimusic-1.2.7.apk` 18,416,263 B · sha256 `3794168c479aaf7080903c1f18c83aa6830fcb6955d71b92e2081b91500e3416`（versionCode 12 / versionName 1.2.7）
-- tag 指向 `72f77ae`（= origin/main）
+### 安卓版 v1.3.0（2026-12-17）
+- Release：https://github.com/amns56780/bili-music/releases/tag/v1.3.0
+- `bilimusic-1.3.0.apk` 18,432,647 B · sha256 `5A31D97E031649C8AFCC49A90DB18D0CD63EC4E5B2E5149870A25390E3E39201`（versionCode 13 / versionName 1.3.0）
+- tag 指向 `91672d0`（= origin/main）
 
 ## 3. 架构速览
 
@@ -115,11 +115,13 @@
 - **v1.1.7（2026-12-12，commit 7ed7d9e）**：
   - 框选重写：不用 `IsWindowHovered`（行按钮 ActiveId 时误判），用子窗口客户区矩形判断起手；松手统一判定（无拖动=切换选中，有拖动=框选）；`bandPressSongId` 改 static
   - 窗口：`WM_NCCALCSIZE` 最大化时把客户区修正到显示器工作区；最小窗口 1000×640 → 1100×640；窄窗口搜索框按剩余空间收缩（≥160px，不够隐藏）不再压按钮；缩放热区 6px → 8px
+- **v1.1.8（2026-12-17，commit ff9a9e3）**：桌面端交互优化 — 跟手浮卡 / 空槽 / 插入线，56px 距离平方变速自动滚动（曲目页+侧栏），右键上移下移 + Alt+↑↓，更多菜单撤销；成功状态文案清理；修复搜索过滤排序索引、空撤销、Esc 退多选、选中底色。
 - 更早：v1.1.4 换曲瞬间音量变大；v1.1.3 撤销；v1.1.2 扫描本地音乐写错歌单；v1.1.1 输出设备切换；v1.1.0。
 
 ### 安卓版
 - v1.2.2 随机播放起点 / 下载前确认；v1.2.3 拖动排序 / 框选 / 合集时长；v1.2.4 合集文字竖排；v1.2.5 单曲拖动误触/无反馈/不可撤销；v1.2.6 单曲拖动跟手预览、松手落位。
 - **v1.2.7（2026-12-12，commit 72f77ae）**：歌单列表拖动「鬼畜闪动」→ 拖动时只跟手（卡片 zIndex 置顶 + 1.04 缩放），**松手按落点一次性移动**（不再每帧 reorder 并清零位移导致两张卡片互踢）。
+- **v1.3.0（2026-12-17，commit 91672d0）**：安卓端交互改进 — 56dp 距离平方变速边界滚动、预览排序 + 空槽 / animateItem、按 id 撤销、菜单上移下移 + TalkBack、成功 Snackbar 清理；另含返回键退多选、0 选中性、重复添加内联、选中底色、下载无障碍等。
 
 ## 8. 已知问题与待办
 
@@ -153,4 +155,4 @@
 | `HANDOVER-CPP.md` / `HANDOVER-JAVA.md` | 2026-11-05 旧交接稿（历史） |
 | `cpp/README.md` | C++ 用户向说明 + 各版本更新 |
 | `source/README.md` | 安卓说明 |
-| `tools/release-notes-v1.1.7.md` / `v1.2.7.md` | 最近两次 release notes |
+| `tools/release-notes-v1.1.8.md` / `v1.3.0.md` | 最近两次 release notes |
