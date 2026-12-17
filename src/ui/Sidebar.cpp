@@ -1,10 +1,12 @@
 #include "ui/Sidebar.h"
 
+#include <algorithm>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "ui/Components.h"
+#include "ui/DragScroll.h"
 #include "ui/Icons.h"
 #include "ui/Theme.h"
 
@@ -24,7 +26,7 @@ std::string sourceLabel(const std::string& sourceType) {
 void drawPlaylistRow(const ImVec2& origin, const StoredPlaylist& playlist, const std::string& subtitle,
                      bool selected, float rowWidth, SidebarActions* actions,
                      std::vector<std::pair<long long, std::pair<ImVec2, ImVec2>>>* rowRects,
-                     bool* dragging, long long* dragId) {
+                     bool* dragging, long long* dragId, float* dragGrabOffsetY) {
     ImGui::PushID((int)playlist.id);
     ImGui::SetCursorPos(ImVec2(ImGui::GetCursorPosX(), ImGui::GetCursorPosY()));
     const bool pressed = ImGui::InvisibleButton("##row", ImVec2(rowWidth, 54.0f));
@@ -36,6 +38,9 @@ void drawPlaylistRow(const ImVec2& origin, const StoredPlaylist& playlist, const
     }
     if (dragging != nullptr && ImGui::IsItemActive() &&
         ImGui::IsMouseDragging(ImGuiMouseButton_Left, 6.0f)) {
+        if (!*dragging && dragGrabOffsetY != nullptr) {
+            *dragGrabOffsetY = ImGui::GetIO().MousePos.y - pos.y;
+        }
         *dragging = true;
         if (dragId != nullptr) *dragId = playlist.id;
     }
@@ -137,12 +142,13 @@ void DrawSidebar(const LibraryStore& store, long long selectedPlaylistId, float 
         std::vector<std::pair<long long, std::pair<ImVec2, ImVec2>>> rowRects;
         static long long dragPlaylistId = -1;
         static bool draggingPlaylist = false;
+        static float dragPlaylistGrabOffsetY = 0.0f;
         for (const StoredPlaylist& playlist : store.playlists()) {
             const std::string subtitle = sourceLabel(playlist.sourceType) + " · " +
                                          std::to_string(store.songCount(playlist.id)) + " 首";
             drawPlaylistRow(ImGui::GetWindowPos(), playlist, subtitle,
                             playlist.id == selectedPlaylistId, rowWidth, actions, &rowRects,
-                            &draggingPlaylist, &dragPlaylistId);
+                            &draggingPlaylist, &dragPlaylistId, &dragPlaylistGrabOffsetY);
             ImGui::Dummy(ImVec2(1.0f, 2.0f));
         }
         if (draggingPlaylist && !rowRects.empty()) {
@@ -164,26 +170,57 @@ void DrawSidebar(const LibraryStore& store, long long selectedPlaylistId, float 
             ImDrawList* dragDraw = ImGui::GetWindowDrawList();
             dragDraw->AddLine(ImVec2(rowRects[0].second.first.x, lineY),
                               ImVec2(rowRects[0].second.second.x, lineY), Colors::Brand, 2.0f);
-            // 拖到上下边缘自动滚动
+            // 拖到上下边缘自动滚动：与曲目页共用 56px 热区、距离平方变速、按帧时间计速。
             const float winTop = ImGui::GetWindowPos().y;
             const float winBottom = winTop + ImGui::GetWindowSize().y;
-            const float edge = 36.0f;
-            float scrollStep = 0.0f;
-            if (mouse.y < winTop + edge) {
-                scrollStep = -10.0f * ((winTop + edge - mouse.y) / edge);
-            } else if (mouse.y > winBottom - edge) {
-                scrollStep = 10.0f * ((mouse.y - (winBottom - edge)) / edge);
+            const float delta = DragScroll::ScrollDelta(mouse.y, winTop, winBottom,
+                                                         ImGui::GetIO().DeltaTime);
+            if (delta != 0.0f) {
+                const float next = std::clamp(ImGui::GetScrollY() + delta, 0.0f,
+                                               ImGui::GetScrollMaxY());
+                ImGui::SetScrollY(next);
             }
-            if (scrollStep != 0.0f) ImGui::SetScrollY(ImGui::GetScrollY() + scrollStep);
-            // 被拖起的歌单行变亮 + 上下拖动光标：给「抓住了」的确认感
+            // 原位置留空槽，拖动中的歌单行用跟手浮卡画在最上。
             for (const auto& row : rowRects) {
                 if (row.first == dragPlaylistId) {
                     dragDraw->AddRectFilled(row.second.first, row.second.second,
-                                            IM_COL32(255, 255, 255, 0x1E), 8.0f);
+                                            Colors::BgSide, Dimens::RadiusRow);
                     dragDraw->AddRect(row.second.first, row.second.second,
-                                      IM_COL32(255, 255, 255, 0x38), 8.0f);
+                                      Colors::Divider, Dimens::RadiusRow, 0, 1.0f);
                     break;
                 }
+            }
+            const StoredPlaylist* draggedPlaylist = nullptr;
+            for (const StoredPlaylist& p : store.playlists()) {
+                if (p.id == dragPlaylistId) {
+                    draggedPlaylist = &p;
+                    break;
+                }
+            }
+            if (draggedPlaylist != nullptr) {
+                const float ghostY = mouse.y - dragPlaylistGrabOffsetY;
+                const float ghostX = rowRects[0].second.first.x;
+                const float ghostW = rowRects[0].second.second.x - ghostX;
+                const ImVec2 ghostMin(ghostX, ghostY);
+                const ImVec2 ghostMax(ghostX + ghostW, ghostY + 54.0f);
+                dragDraw->AddRectFilled(ImVec2(ghostMin.x, ghostMin.y + 4.0f),
+                                        ImVec2(ghostMax.x, ghostMax.y + 4.0f),
+                                        IM_COL32(0, 0, 0, 90), Dimens::RadiusRow);
+                dragDraw->AddRectFilled(ghostMin, ghostMax, Colors::Active, Dimens::RadiusRow);
+                dragDraw->AddRect(ghostMin, ghostMax, Colors::Brand, Dimens::RadiusRow, 0, 1.5f);
+                CoverImage(
+                    draggedPlaylist->title.empty() ? draggedPlaylist->sourceType : draggedPlaylist->title,
+                    ImVec2(ghostMin.x + 11.0f, ghostY + (54.0f - Dimens::CoverSide) / 2.0f),
+                    Dimens::CoverSide, Dimens::RadiusCoverSm, draggedPlaylist->coverUrl,
+                    draggedPlaylist->coverPath);
+                const float textX = ghostMin.x + 11.0f + Dimens::CoverSide + 10.0f;
+                const float textWidth = ghostW - (textX - ghostMin.x) - 10.0f;
+                TextEllipsis(draggedPlaylist->title, textWidth, GetFonts().body, Colors::Text,
+                             ImVec2(textX, ghostY + 10.0f));
+                const std::string sub = sourceLabel(draggedPlaylist->sourceType) + " · " +
+                                        std::to_string(store.songCount(draggedPlaylist->id)) + " 首";
+                TextEllipsis(sub, textWidth, GetFonts().small, Colors::Text3,
+                             ImVec2(textX, ghostY + 30.0f));
             }
             ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNS);
             if (ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {

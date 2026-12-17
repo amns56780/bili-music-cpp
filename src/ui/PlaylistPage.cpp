@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "ui/Components.h"
+#include "ui/DragScroll.h"
 #include "ui/Icons.h"
 #include "ui/Theme.h"
 
@@ -132,6 +133,8 @@ void DrawPlaylistPage(const LibraryStore& store, const StoredPlaylist* playlist,
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8.0f, 12.0f));
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(14.0f, 8.0f));
     if (ImGui::BeginPopup("page_menu")) {
+        if (ImGui::Selectable("撤销上一步（Ctrl+Z）")) actions->undoLast = true;
+        ImGui::Separator();
         if (ImGui::Selectable("重命名歌单")) actions->requestRename = true;
         if (ImGui::Selectable("从歌单视频选封面")) actions->pickCoverFromSong = true;
         if (ImGui::Selectable("从本地图片选封面")) actions->pickCoverFromFile = true;
@@ -190,6 +193,7 @@ void DrawPlaylistPage(const LibraryStore& store, const StoredPlaylist* playlist,
     static long long dragScopePlaylistId = -1;
     static long long dragSongId = -1;
     static bool dragSongActive = false;
+    static float dragGrabOffsetY = 0.0f;
     static bool bandArmed = false;
     static bool bandActive = false;
     static ImVec2 bandStart(0.0f, 0.0f);
@@ -198,6 +202,7 @@ void DrawPlaylistPage(const LibraryStore& store, const StoredPlaylist* playlist,
         dragScopePlaylistId = playlist->id;
         dragSongId = -1;
         dragSongActive = false;
+        dragGrabOffsetY = 0.0f;
         bandArmed = false;
         bandActive = false;
         bandPressSongId = -1;
@@ -233,6 +238,11 @@ void DrawPlaylistPage(const LibraryStore& store, const StoredPlaylist* playlist,
         } else if (hovered) {
             rowDraw->AddRectFilled(pos, ImVec2(pos.x + rowWidth, pos.y + Dimens::RowHeight),
                                    Colors::Hover, Dimens::RadiusRow);
+        }
+        // 多选模式：选中整行加主题色底（不再只有小复选框一个信号）。
+        if (selectMode && selectedSongIds.count(song.id) != 0) {
+            rowDraw->AddRectFilled(pos, ImVec2(pos.x + rowWidth, pos.y + Dimens::RowHeight),
+                                   Colors::BrandSoft, Dimens::RadiusRow);
         }
         // 多选模式：勾选框；普通模式：序号 / 播放中图标
         if (selectMode) {
@@ -276,8 +286,24 @@ void DrawPlaylistPage(const LibraryStore& store, const StoredPlaylist* playlist,
         // 普通模式：按住某一行上下拖动 = 调整歌单内顺序
         if (!selectMode && ImGui::IsItemActive() &&
             ImGui::IsMouseDragging(ImGuiMouseButton_Left, 6.0f)) {
+            if (!dragSongActive) {
+                // 记住按下时在行内的位置，浮卡才能跟手不跳。
+                dragGrabOffsetY = ImGui::GetIO().MousePos.y - pos.y;
+            }
             dragSongActive = true;
             dragSongId = song.id;
+        }
+        // 不用拖动的替代路径：悬停某行时 Alt+↑/↓ 上移/下移一位。
+        if (hovered && !selectMode && !dragSongActive && ImGui::GetIO().KeyAlt) {
+            if (ImGui::IsKeyPressed(ImGuiKey_UpArrow, true) && i > 0) {
+                actions->nudgeSong = true;
+                actions->nudgeSongId = song.id;
+                actions->nudgeSongDelta = -1;
+            } else if (ImGui::IsKeyPressed(ImGuiKey_DownArrow, true) && i + 1 < songs.size()) {
+                actions->nudgeSong = true;
+                actions->nudgeSongId = song.id;
+                actions->nudgeSongDelta = 1;
+            }
         }
         if (selectMode) {
             // 按下时只记录，松手时再决定：没拖动 = 切换选中，拖动了 = 框选。
@@ -296,6 +322,20 @@ void DrawPlaylistPage(const LibraryStore& store, const StoredPlaylist* playlist,
         ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(12.0f, 7.0f));
         if (ImGui::BeginPopup("song_menu")) {
             if (ImGui::Selectable("播放")) actions->playSongId = song.id;
+            if (ImGui::Selectable("上移一位（Alt+↑）", false,
+                                  i > 0 ? ImGuiSelectableFlags_None : ImGuiSelectableFlags_Disabled)) {
+                actions->nudgeSong = true;
+                actions->nudgeSongId = song.id;
+                actions->nudgeSongDelta = -1;
+            }
+            if (ImGui::Selectable("下移一位（Alt+↓）", false,
+                                  i + 1 < songs.size() ? ImGuiSelectableFlags_None
+                                                       : ImGuiSelectableFlags_Disabled)) {
+                actions->nudgeSong = true;
+                actions->nudgeSongId = song.id;
+                actions->nudgeSongDelta = 1;
+            }
+            ImGui::Separator();
             if (ImGui::Selectable(selectMode ? "取消多选" : "多选")) {
                 if (!selectMode) actions->toggleSelectMode = true;
                 actions->toggleSong = true;
@@ -316,23 +356,21 @@ void DrawPlaylistPage(const LibraryStore& store, const StoredPlaylist* playlist,
     const bool mouseDown = ImGui::IsMouseDown(ImGuiMouseButton_Left);
     const bool mouseReleased = ImGui::IsMouseReleased(ImGuiMouseButton_Left);
 
-    // 拖动时靠近上下边缘自动滚动（长歌单也能拖到屏幕外）
+    // 拖动/框选靠近上下边缘自动滚动：56px 热区，越靠边越快，按帧时间计速。
     auto autoScrollNearEdge = [&]() {
         const float winTop = ImGui::GetWindowPos().y;
         const float winBottom = winTop + ImGui::GetWindowSize().y;
-        const float edge = 44.0f;
-        float step = 0.0f;
-        if (mouse.y < winTop + edge) {
-            step = -12.0f * ((winTop + edge - mouse.y) / edge);
-        } else if (mouse.y > winBottom - edge) {
-            step = 12.0f * ((mouse.y - (winBottom - edge)) / edge);
-        }
-        if (step != 0.0f) ImGui::SetScrollY(ImGui::GetScrollY() + step);
+        const float delta = DragScroll::ScrollDelta(mouse.y, winTop, winBottom,
+                                                     ImGui::GetIO().DeltaTime);
+        if (delta == 0.0f) return;
+        const float next = std::clamp(ImGui::GetScrollY() + delta, 0.0f, ImGui::GetScrollMaxY());
+        ImGui::SetScrollY(next);
     };
 
     // ---------- 普通模式：拖动排序，落点画一条红线 ----------
     int dragTargetIndex = -1;
     if (dragSongActive) {
+        autoScrollNearEdge();
         // 目标 = 「插入到第几行之前」，默认追加到末尾（rowHits.size()）
         dragTargetIndex = (int)rowHits.size();
         for (size_t i = 0; i < rowHits.size(); ++i) {
@@ -347,17 +385,41 @@ void DrawPlaylistPage(const LibraryStore& store, const StoredPlaylist* playlist,
         const float lineX0 = rowHits.empty() ? rowX : rowHits[0].min.x;
         const float lineX1 = rowHits.empty() ? rowX + rowWidth : rowHits[0].max.x;
         rowDraw->AddLine(ImVec2(lineX0, lineY), ImVec2(lineX1, lineY), Colors::Brand, 2.0f);
-        // 被拖起的行变亮 + 上下拖动光标：给「抓住了」的确认感
+        // 原位置画成空槽，被拖起的行用浮卡跟手，落点仍用上面那条插入线。
         for (const RowHit& hit : rowHits) {
-            if (hit.id == dragSongId) {
-                rowDraw->AddRectFilled(hit.min, hit.max, IM_COL32(255, 255, 255, 0x1E),
-                                       Dimens::RadiusRow);
-                rowDraw->AddRect(hit.min, hit.max, IM_COL32(255, 255, 255, 0x38), Dimens::RadiusRow);
+            if (hit.id != dragSongId) continue;
+            rowDraw->AddRectFilled(hit.min, hit.max, Colors::Bg, Dimens::RadiusRow);
+            rowDraw->AddRect(hit.min, hit.max, Colors::Divider, Dimens::RadiusRow, 0, 1.0f);
+            break;
+        }
+        const StoredSong* dragged = nullptr;
+        for (const StoredSong* item : songs) {
+            if (item->id == dragSongId) {
+                dragged = item;
                 break;
             }
         }
+        if (dragged != nullptr) {
+            const float ghostY = mouse.y - dragGrabOffsetY;
+            const ImVec2 ghostMin(rowX, ghostY);
+            const ImVec2 ghostMax(rowX + rowWidth, ghostY + Dimens::RowHeight);
+            rowDraw->AddRectFilled(ImVec2(ghostMin.x, ghostMin.y + 4.0f),
+                                   ImVec2(ghostMax.x, ghostMax.y + 4.0f),
+                                   IM_COL32(0, 0, 0, 90), Dimens::RadiusRow);
+            rowDraw->AddRectFilled(ghostMin, ghostMax, Colors::Active, Dimens::RadiusRow);
+            rowDraw->AddRect(ghostMin, ghostMax, Colors::Brand, Dimens::RadiusRow, 0, 1.5f);
+            TextEllipsis(dragged->title, artistX - (ghostMin.x + 48.0f + 24.0f) - 16.0f,
+                         GetFonts().body, Colors::Text,
+                         ImVec2(ghostMin.x + 48.0f + 24.0f, ghostY + 11.0f));
+            TextEllipsis(dragged->artist, 230.0f, GetFonts().small, Colors::Text2,
+                         ImVec2(artistX, ghostY + 12.0f));
+            const std::string duration = formatDuration(dragged->durationMs);
+            const float durationWidth = MeasureText(GetFonts().small, 15.0f, duration);
+            rowDraw->AddText(GetFonts().small, 15.0f,
+                             ImVec2(rowX + rowWidth - 30.0f - durationWidth, ghostY + 15.0f),
+                             Colors::Text2, duration.c_str());
+        }
         ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNS);
-        autoScrollNearEdge();
         if (mouseReleased) {
             actions->reorderSong = true;
             actions->reorderSongId = dragSongId;

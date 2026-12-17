@@ -632,12 +632,13 @@ bool LibraryStore::moveSongWithinPlaylist(int64_t songId, int newIndex) {
     int target = newIndex;
     if (target < 0) target = 0;
     if (target > (int)ordered.size()) target = (int)ordered.size();
+    // 先把「删掉源位置」的偏移归一化，再判断是否真的换了位置：
+    // 原位、以及原位下一条（先删后插后回到原处）都应当返回 false，不能留下空撤销点。
+    if (from < target) --target;
+    target = std::clamp(target, 0, (int)ordered.size() - 1);
     if (target == from) return false;
     StoredSong* moving = *it;
     ordered.erase(it);
-    if (from < target) --target;
-    if (target < 0) target = 0;
-    if (target > (int)ordered.size()) target = (int)ordered.size();
     ordered.insert(ordered.begin() + target, moving);
     for (int i = 0; i < (int)ordered.size(); ++i) ordered[(size_t)i]->sortOrder = i;
     // songs_ 必须按 (playlistId, sortOrder) 重排：songsOf() 直接按 vector 顺序取，
@@ -660,12 +661,12 @@ bool LibraryStore::movePlaylist(int64_t playlistId, int newIndex) {
     int target = newIndex;  // 插入到第几行之前（0..size）
     if (target < 0) target = 0;
     if (target > (int)playlists_.size()) target = (int)playlists_.size();
+    // 同 moveSongWithinPlaylist：先归一化删后偏移，再判是否真的移动。
+    if (from < target) --target;
+    target = std::clamp(target, 0, (int)playlists_.size() - 1);
     if (target == from) return false;
     StoredPlaylist moving = *it;
     playlists_.erase(it);
-    if (from < target) --target;
-    if (target < 0) target = 0;
-    if (target > (int)playlists_.size()) target = (int)playlists_.size();
     playlists_.insert(playlists_.begin() + target, moving);
     save(nullptr);
     return true;

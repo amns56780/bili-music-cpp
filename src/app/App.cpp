@@ -2311,7 +2311,6 @@ void App::pollAsync() {
             song.durationMs = event.durationMs;
             const int added = store_.addSongs(event.songId, {song});
             if (added > 0) {
-                setStatus("已添加「" + event.title + "」到歌单");
                 AppLog::info("App", "添加单曲到歌单：" + event.bvid + " " + event.title);
             } else {
                 setStatus("「" + event.title + "」已经在这个歌单里了", true);
@@ -2369,7 +2368,7 @@ void App::pollAsync() {
             accountName_ = event.userName;
             accountId_ = event.userId;
             if (event.loggedIn) {
-                setStatus("已登录：" + event.userName + "（UID " + std::to_string(event.userId) + "）");
+                setStatus("");  // 账号区已经显示登录态，清掉旧的「正在验证」字样。
             } else {
                 setStatus(event.ok ? "Cookie 无效或已过期，请重新登录" : "登录态校验失败：" + event.message,
                           true);
@@ -2524,9 +2523,7 @@ void App::handleNameDialogConfirm() {
             return;
         }
         pushUndo("重命名歌单");
-        if (store_.renamePlaylist(id, normalized)) {
-            setStatus("已重命名歌单：" + normalized);
-        } else {
+        if (!store_.renamePlaylist(id, normalized)) {
             setStatus("重命名失败", true);
         }
         nameDialogRequested_ = false;
@@ -2544,7 +2541,6 @@ void App::handleNameDialogConfirm() {
     pushUndo("新建歌单「" + normalized + "」");
     const int64_t id = store_.createPlaylist(normalized);
     selectPlaylist(id);
-    setStatus("已新建歌单：" + normalized);
     nameDialogRequested_ = false;
 }
 
@@ -2565,15 +2561,12 @@ void App::handleConflictChoice(int choice) {
         const int64_t id = choice == 0 ? store_.createPlaylistOverwriting(desired)
                                        : store_.createPlaylist(desired);
         selectPlaylist(id);
-        setStatus("已新建歌单：" + desired);
         return;
     }
     if (action == ConflictAction::Rename) {
         const int64_t id = conflictPlaylistId_;
         if (choice == 0) store_.deletePlaylistByTitle(desired, id);
-        if (store_.renamePlaylist(id, desired)) {
-            setStatus("已重命名歌单：" + desired);
-        } else {
+        if (!store_.renamePlaylist(id, desired)) {
             setStatus("重命名失败", true);
         }
         return;
@@ -2780,9 +2773,7 @@ void App::chooseLocalCover() {
         return;
     }
     pushUndo("更换歌单封面");
-    if (store_.setPlaylistCover(playlist->id, "", wideToUtf8(destination))) {
-        setStatus("已设置歌单封面（本地图片）");
-    } else {
+    if (!store_.setPlaylistCover(playlist->id, "", wideToUtf8(destination))) {
         setStatus("设置封面失败", true);
     }
 }
@@ -2922,7 +2913,6 @@ void App::handleCacheReady(const AsyncEvent& event) {
 void App::clearPlaybackCache() {
     removePlaybackCacheFiles();
     cachingSongs_.clear();
-    setStatus("已清除播放缓存");
     AppLog::info("App", "已清除播放缓存");
 }
 
@@ -3203,7 +3193,6 @@ void App::drawM3Dialogs() {
                     selectedPlaylistId_ =
                         store_.playlists().empty() ? -1 : store_.playlists().front().id;
                 }
-                setStatus("已删除歌单");
             }
             deleteDialogRequested_ = false;
             ImGui::CloseCurrentPopup();
@@ -3405,9 +3394,8 @@ void App::drawM3Dialogs() {
         if (ImGui::Button("删除", ImVec2(110.0f, 32.0f))) {
             const std::vector<int64_t> ids(selectedSongIds_.begin(), selectedSongIds_.end());
             pushUndo("删除曲目");
-    const int removed = store_.removeSongs(ids);
+    store_.removeSongs(ids);
             selectedSongIds_.clear();
-            setStatus("已删除 " + std::to_string(removed) + " 首曲目");
             deleteSongsDialogRequested_ = false;
             ImGui::CloseCurrentPopup();
         }
@@ -3434,9 +3422,7 @@ void App::drawM3Dialogs() {
             if (pendingRemoveSongId_ >= 0) {
                 pushUndo("删除单曲");
                 const int removed = store_.removeSongs({pendingRemoveSongId_});
-                if (removed > 0) {
-                    setStatus("已删除 1 首曲目");
-                } else {
+                if (removed <= 0) {
                     undoStack_.pop_back();  // 没删掉：不留下空撤销点
                 }
             }
@@ -3555,9 +3541,7 @@ void App::drawM3Dialogs() {
                 for (const StoredSong* song : coverSongs) {
                     if (song->id != applySongId) continue;
                     pushUndo("更换歌单封面");
-                    if (store_.setPlaylistCover(playlist->id, song->coverUrl, "")) {
-                        setStatus("已设置歌单封面（来自歌单视频）");
-                    }
+                    store_.setPlaylistCover(playlist->id, song->coverUrl, "");
                     break;
                 }
                 coverSongDialogRequested_ = false;
@@ -3603,7 +3587,6 @@ void App::drawM3Dialogs() {
         if (ImGui::Checkbox("播放时自动缓存整首 + 预取下一首（推荐）", &fullCache)) {
             fullCacheEnabled_ = fullCache;
             bili_.setSetting("audio.full_cache", fullCache ? "1" : "0");
-            setStatus(fullCache ? "已开启自动整首缓存" : "已关闭自动整首缓存");
             if (fullCache) prefetchNextSongCache();
         }
         ImGui::TextDisabled("缓存完成后拖动进度条即时响应；文件在 %USERPROFILE%\\.bilimusic\\cache");
@@ -3621,7 +3604,6 @@ void App::drawM3Dialogs() {
         ImGui::BeginDisabled(!hasCurrentSong || currentCached || currentCaching);
         if (ImGui::Button("立即缓存整首当前曲目", ImVec2(210.0f, 32.0f)) && hasCurrentSong) {
             startCacheDownload(playingSongId_, curBvid_, curCid_, qualityId_, playingTitle_, true);
-            setStatus("已开始缓存整首：" + playingTitle_);
         }
         ImGui::EndDisabled();
         if (currentCached) {
@@ -4120,7 +4102,7 @@ void App::drawDialogs() {
                 accountLoggedIn_ = false;
                 accountName_.clear();
                 accountId_ = 0;
-                setStatus("已退出登录");
+                setStatus("");
                 ImGui::CloseCurrentPopup();
             }
             ImGui::SameLine();
@@ -4148,8 +4130,8 @@ void App::draw() {
         // [ / ] 切歌；← / → 快退/快进 3 秒
         if (ImGui::IsKeyPressed(ImGuiKey_LeftBracket, false)) playPrevious();
         if (ImGui::IsKeyPressed(ImGuiKey_RightBracket, false)) playNext();
-        if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow, false)) seekRelative(-3.0);
-        if (ImGui::IsKeyPressed(ImGuiKey_RightArrow, false)) seekRelative(3.0);
+        if (!io.KeyAlt && ImGui::IsKeyPressed(ImGuiKey_LeftArrow, false)) seekRelative(-3.0);
+        if (!io.KeyAlt && ImGui::IsKeyPressed(ImGuiKey_RightArrow, false)) seekRelative(3.0);
     }
     // 窗口内快捷键：空格 = 播放/暂停，←/→（或 [ ]）= 切歌，F11 = 全屏
     if (!immersiveOpen_ && ImGui::IsKeyPressed(ImGuiKey_F11, false)) toggleImmersiveFullscreen();
@@ -4159,13 +4141,20 @@ void App::draw() {
         ImGui::IsKeyPressed(ImGuiKey_Z, false)) {
         undoLastOperation();
     }
+    // Esc 先退出多选（再按才轮到其它 Esc 行为）；输入框/弹窗中让给它们。
+    if (!immersiveOpen_ && selectMode_ && !io.WantTextInput &&
+        !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel) &&
+        ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+        selectMode_ = false;
+        selectedSongIds_.clear();
+    }
     if (!immersiveOpen_ && !io.WantTextInput && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel)) {
         if (ImGui::IsKeyPressed(ImGuiKey_Space, false)) togglePlayback();
         // [ / ] 切歌；← / → 快退/快进 3 秒
         if (ImGui::IsKeyPressed(ImGuiKey_LeftBracket, false)) playPrevious();
         if (ImGui::IsKeyPressed(ImGuiKey_RightBracket, false)) playNext();
-        if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow, false)) seekRelative(-3.0);
-        if (ImGui::IsKeyPressed(ImGuiKey_RightArrow, false)) seekRelative(3.0);
+        if (!io.KeyAlt && ImGui::IsKeyPressed(ImGuiKey_LeftArrow, false)) seekRelative(-3.0);
+        if (!io.KeyAlt && ImGui::IsKeyPressed(ImGuiKey_RightArrow, false)) seekRelative(3.0);
     }
     const float titleBarHeight = Ui::Dimens::TitleBarHeight;
     const float playerHeight = Ui::Dimens::PlayerHeight;
@@ -4265,13 +4254,13 @@ void App::draw() {
     if (sidebarActions.selectPlaylist) selectPlaylist(sidebarActions.playlistId);
     if (sidebarActions.reorderPlaylist && sidebarActions.reorderPlaylistId >= 0) {
         pushUndo("调整歌单顺序");
-        if (store_.movePlaylist(sidebarActions.reorderPlaylistId,
-                                sidebarActions.reorderPlaylistIndex)) {
-            setStatus("已调整歌单顺序");
-        } else {
+        if (!store_.movePlaylist(sidebarActions.reorderPlaylistId,
+                                 sidebarActions.reorderPlaylistIndex)) {
             undoStack_.pop_back();  // 位置没变：不留下空撤销点
         }
+        // 顺序已经在眼前变了，不再发“已调整歌单顺序”的状态回执。
     }
+    if (pageActions.undoLast) undoLastOperation();
     if (sidebarActions.createPlaylist) openCreatePlaylistDialog();
     if (sidebarActions.pasteLink) linkDialogRequested_ = true;
     if (sidebarActions.login) loginDialogRequested_ = true;
@@ -4280,7 +4269,7 @@ void App::draw() {
         accountLoggedIn_ = false;
         accountName_.clear();
         accountId_ = 0;
-        setStatus("已退出登录");
+        setStatus("");
     }
     if (sidebarActions.openOutputDevice) {
         refreshOutputDevices();
@@ -4335,11 +4324,52 @@ void App::draw() {
         for (long long songId : pageActions.selectionIds) selectedSongIds_.insert(songId);
     }
     if (pageActions.reorderSong && pageActions.reorderSongId >= 0) {
+        int reorderIndex = pageActions.reorderSongIndex;
+        if (!playlistSearchText_.empty()) {
+            // 搜索时行号是过滤后列表的下标，moveSongWithinPlaylist 用的是整张歌单的
+            // 插入位。把落点换算回全量顺序：落点前那一首的完整下标；落点是末尾就
+            // 放在最后一首可见曲目之后，而不是整张歌单的最后。
+            const std::vector<const StoredSong*> visible = currentSongs();
+            const std::vector<const StoredSong*> allSongs = store_.songsOf(selectedPlaylistId_);
+            auto fullIndexOf = [&allSongs](long long id) {
+                for (int i = 0; i < (int)allSongs.size(); ++i) {
+                    if (allSongs[(size_t)i]->id == id) return i;
+                }
+                return -1;
+            };
+            if (!visible.empty()) {
+                if (reorderIndex >= (int)visible.size()) {
+                    const int lastVisibleIndex = fullIndexOf(visible.back()->id);
+                    reorderIndex = lastVisibleIndex < 0 ? -1 : lastVisibleIndex + 1;
+                } else if (reorderIndex >= 0) {
+                    reorderIndex = fullIndexOf(visible[(size_t)reorderIndex]->id);
+                }
+                if (reorderIndex < 0) reorderIndex = pageActions.reorderSongIndex;
+            }
+        }
         pushUndo("调整曲目顺序");
-        if (store_.moveSongWithinPlaylist(pageActions.reorderSongId, pageActions.reorderSongIndex)) {
-            setStatus("已调整曲目顺序");
-        } else {
+        if (!store_.moveSongWithinPlaylist(pageActions.reorderSongId, reorderIndex)) {
             undoStack_.pop_back();  // 位置没变：不留下空撤销点
+        }
+        // 顺序已经在眼前变了，不再发“已调整曲目顺序”的状态回执。
+    }
+    if (pageActions.nudgeSong && pageActions.nudgeSongId >= 0 && pageActions.nudgeSongDelta != 0) {
+        // 用完整歌单的顺序算，不依赖当前搜索过滤后的可见列表。
+        const std::vector<const StoredSong*> allSongs = store_.songsOf(selectedPlaylistId_);
+        int fromIndex = -1;
+        for (int i = 0; i < (int)allSongs.size(); ++i) {
+            if (allSongs[(size_t)i]->id == pageActions.nudgeSongId) {
+                fromIndex = i;
+                break;
+            }
+        }
+        const int toIndex = fromIndex + (pageActions.nudgeSongDelta < 0 ? -1 : 2);
+        if (fromIndex >= 0 &&
+            (pageActions.nudgeSongDelta < 0 ? fromIndex > 0 : fromIndex + 1 < (int)allSongs.size())) {
+            pushUndo("调整曲目顺序");
+            if (!store_.moveSongWithinPlaylist(pageActions.nudgeSongId, toIndex)) {
+                undoStack_.pop_back();
+            }
         }
     }
     if (pageActions.requestRemoveSong && pageActions.removeSongId >= 0) {

@@ -39,6 +39,12 @@ struct PlaylistPageActions {
     bool reorderSong = false;
     long long reorderSongId = -1;
     int reorderSongIndex = -1;
+    // 不用拖动的替代路径：菜单项或 Alt+↑/↓ 把该曲目上移/下移一位
+    bool nudgeSong = false;
+    long long nudgeSongId = -1;
+    int nudgeSongDelta = 0;
+    // 「更多」菜单里的撤销上一步（由 App 调 undoLastOperation）
+    bool undoLast = false;
     // 框选：一次性设置选中集合（空集合 = 清空）
     bool setSelection = false;
     std::vector<long long> selectionIds;
