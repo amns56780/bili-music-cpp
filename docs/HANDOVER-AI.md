@@ -386,3 +386,14 @@ sourceType 语义：FAV（收藏夹）/ TOVIEW（稍后再看）/ UPLOAD（UP主
 - 安装：`build/dist/bilimusic-cpp-setup.exe /S "/D=D:/bilimusic"`；验证 `HKCU\...\Uninstall\bilimusic` 的 DisplayVersion 与 `cpp-app.log` 的启动行。
 - v1.1.8 实测：DisplayVersion 1.1.8，`bilimusic v1.1.8 启动` 日志；package 自检 374 payload files、startup 1004ms、Working Set 212.9MB；g++ 单测通过。
 - **未做**：真窗口人工操作验收（浮卡、边缘滚动、Esc、Alt+↑↓ 的真实手感）。
+
+---
+
+### 13.5 发版后补丁：浮卡左移 240px（2026-12-17）
+
+- 用户截图：拖动单曲时红框浮卡只剩 UP 主与时长，序号/标题不见。根因不是图片裁切，是 `ghostMin(rowX, ghostY)` 的 x 用了 content 窗口局部坐标。`rowDraw` 是 child window 的 drawlist，坐标是屏幕系：content 窗口 x=240、`rowX=22`，少加 `windowPos.x` → 浮卡从 22 开始，被 child clip 切掉左侧 240px，正好是 # / 标题列；UP主(702) 与时长(924) 只是侥幸还在可见区。
+- 正确写法：`const ImVec2 ghostMin(windowPos.x + rowX, ghostY);`。**y 不要再加 windowPos.y**：`ghostY = io.MousePos.y - dragGrabOffsetY` 本身就是屏幕 y。我第一版错写成 `abs(rowX, ghostY)`，把 y 又加了 ~36，矩形下移而文字留在原 y，截图就变成「空的整宽红框」。
+- 同时补 `draggedIndex` 的序号绘制（`ghostMin.x + 48 - numberWidth`），并把时长 x 改成 `ghostMin.x + rowWidth - 30 - durationWidth`，`TextEllipsis` 的 title 宽度/位置自动跟着 ghostMin 走；这些公式现在与普通行 `pos.x + ...` 完全一致。
+- 顺带修表头：`UP主` 原来用 `abs(artistX)`，而 `artistX` 本身已是屏幕 x，结果表头比行里歌手（702）右偏 240（943）；改为 `ImVec2(artistX, windowPos.y + tableTop + 9)` 后与行对齐。标题/时长表头原本就是对的。
+- 验证：`build.ps1` → 备份旧 exe → 覆盖 D:/bilimusic（sha `DFFA1948…`）→ 重启；CUA 把窗口置前后，用系统鼠标在第 2 行向上轻拖 8px：浮卡显示 `2` + 标题 + UP主 + `5:51`，左右边界=262..1207，松手原位后 `playlists.json` hash 与 mtime 不变。
+- **这是发版后补丁，未 bump 版本 / 未重发 GitHub**：v1.1.8 release 的两个资产仍是原构建。要公开修正版需另走 `1.1.9` 的 bump → package → main/tag/release 流程。

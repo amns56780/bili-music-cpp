@@ -216,7 +216,7 @@
 ### 11.6 尚未验证 / 注意事项
 
 - **安卓没真机验收**：`adb devices` 当时为空；29 个单测只覆盖滚动速度 / 落点纯函数，拖动跟手、落位动画、TalkBack、返回键是编译 + 静态检查。
-- **桌面没人工窗口验收**：只做了构建、打包自检、启动冒烟、纯函数单测；滚动手感、浮卡、Esc、Alt+↑↓ 需在真窗口确认。
+- **桌面：发布时没做完整人工窗口验收**（构建、打包自检、启动冒烟、纯函数单测）。发版后为验证浮卡坐标补丁，2026-12-17 19:20 用 CUA 系统鼠标做了第 2 行向上轻拖 8px 的实拍（见 §11.8）；长距离滚动、Esc、Alt+↑↓ 的真实手感仍待确认。
 - ImGui 没有系统级读屏语义；桌面给的是键盘 / 菜单替代（不等于屏幕阅读器）。安卓用了 `announceForAccessibility`（不是 `liveRegion`）。
 - 历史遗留：`source` 本地 main 与 origin/main 已分叉（ahead 91 / behind 91），不合并；v1.1.7 / v1.2.7 的旧修复也仍待用户确认。
 - 撤销：安卓是最后一笔内存快照（一层），桌面 Ctrl+Z 是 20 步整份快照、没有 redo。后续可选：多步 Undo/Redo、完整无障碍层。
@@ -233,3 +233,14 @@
     powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1
     g++ -std=c++20 -O0 -I src tests/drag_scroll_test.cpp -o tests/drag_scroll_test.exe && tests/drag_scroll_test.exe
 
+---
+
+### 11.8 发版后补丁：拖动浮卡左移 240px
+
+发版约 15 分钟后用户发来截图：拖动单曲排序时，红色浮卡只剩 UP 主与 4:04，序号与标题不见了，并且怀疑「左半部分进入左侧歌单列表范围」。
+
+- **根因（坐标）**：`PlaylistPage.cpp` 在 `##song_rows` child 的 drawlist 上画浮卡，坐标应是屏幕坐标；但 `ghostMin(rowX, ghostY)` 的 x 是 content 窗口局部坐标（22），没加 content 窗口的 `windowPos.x`（240）。浮卡从屏幕 x=22 开始，被 child 的 clip 裁掉左侧 240px，正好丢掉 # 与标题；UP主在 702、时长在 924，仍落在可见区，所以只剩它们。
+- **修**：`ghostMin(windowPos.x + rowX, ghostY)`。`ghostY = io.MousePos.y - dragGrabOffsetY` 本来就是屏幕 y，**不能再加 windowPos.y**（我第一版写成 `abs(rowX, ghostY)`，结果矩形下移约 36、文字留原地 → 空红框；立即改回）。补画 `draggedIndex` 的序号；时长的 `rowX + ...` 改成 `ghostMin.x + ...`；title 的最大宽/位置随 ghostMin 正确；浮卡算式与普通行 `pos.x + ...` 对齐。
+- **同类的表头 bug**：`UP主` 表头原先 `abs(artistX)` 多加了一次 windowPos.x（行内歌手上 x=702、表头 x=943）；改为 `ImVec2(artistX, windowPos.y + tableTop + 9)` 后与行对齐。标题/时长表头原本正确。
+- **实测**：重新 `build.ps1` → 停进程 → 备份旧 exe → 覆盖 `D:/bilimusic/bilimusic.exe`（sha256 `DFFA194845D2DAA7EE945391D4C938D52DBF6E3213C93F9086F162403508CC4B`）→ 重启。CUA 把窗口置前后，系统鼠标在列表第 2 行向上轻拖 8px：截图里浮卡显示「2」+ `【2022动物园拜年祭单品】我还年轻 我还年轻` + `沈默沈默` + `5:51`，横跨 262..1207，没有越过侧栏；松手在原位，`playlists.json` 的 sha256/mtime 都不变（no-op）。
+- **状态**：这是 v1.1.8 发布后的本地补丁，只 commit/push main；没有 bump 版本、没有重做 GitHub release（v1.1.8 的 setup/zip 仍是补丁前构建）。要发布修正版，可下一步走 1.1.9。

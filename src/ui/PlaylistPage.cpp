@@ -176,7 +176,9 @@ void DrawPlaylistPage(const LibraryStore& store, const StoredPlaylist* playlist,
     draw->AddText(GetFonts().small, 15.0f, abs(rowX + 48.0f - 8.0f, tableTop + 9.0f), Colors::Text3,
                   selectMode ? "选择" : "#");
     draw->AddText(GetFonts().small, 15.0f, abs(rowX + 48.0f + 24.0f, tableTop + 9.0f), Colors::Text3, "音乐标题");
-    draw->AddText(GetFonts().small, 15.0f, abs(artistX, tableTop + 9.0f), Colors::Text3, "UP主");
+    // artistX 与行内 TextEllipsis 用的屏幕 x 相同；再走 abs() 会多偏一个 windowPos.x（240px）。
+    draw->AddText(GetFonts().small, 15.0f, ImVec2(artistX, windowPos.y + tableTop + 9.0f),
+                  Colors::Text3, "UP主");
     const float durationHeaderWidth = MeasureText(GetFonts().small, 15.0f, "时长");
     // 表头与数值同样右对齐到 rowWidth - 30（子窗口 padding 为 0，行的 pos.x 就是 rowX）
     draw->AddText(GetFonts().small, 15.0f,
@@ -392,22 +394,33 @@ void DrawPlaylistPage(const LibraryStore& store, const StoredPlaylist* playlist,
             rowDraw->AddRect(hit.min, hit.max, Colors::Divider, Dimens::RadiusRow, 0, 1.0f);
             break;
         }
+        size_t draggedIndex = 0;
         const StoredSong* dragged = nullptr;
-        for (const StoredSong* item : songs) {
-            if (item->id == dragSongId) {
-                dragged = item;
+        for (size_t idx = 0; idx < songs.size(); ++idx) {
+            if (songs[idx]->id == dragSongId) {
+                dragged = songs[idx];
+                draggedIndex = idx;
                 break;
             }
         }
         if (dragged != nullptr) {
             const float ghostY = mouse.y - dragGrabOffsetY;
-            const ImVec2 ghostMin(rowX, ghostY);
-            const ImVec2 ghostMax(rowX + rowWidth, ghostY + Dimens::RowHeight);
+            // 这个 drawlist 用屏幕坐标：rowX 是 content 窗口的局部 x，必须加 windowPos.x；
+            // ghostY 来自 io.MousePos.y，本来就是屏幕 y，不能再加 windowPos.y。
+            // 之前 x 少加 240px，浮卡左移被 child clip 切掉序号和标题。
+            const ImVec2 ghostMin(windowPos.x + rowX, ghostY);
+            const ImVec2 ghostMax(ghostMin.x + rowWidth, ghostMin.y + Dimens::RowHeight);
             rowDraw->AddRectFilled(ImVec2(ghostMin.x, ghostMin.y + 4.0f),
                                    ImVec2(ghostMax.x, ghostMax.y + 4.0f),
                                    IM_COL32(0, 0, 0, 90), Dimens::RadiusRow);
             rowDraw->AddRectFilled(ghostMin, ghostMax, Colors::Active, Dimens::RadiusRow);
             rowDraw->AddRect(ghostMin, ghostMax, Colors::Brand, Dimens::RadiusRow, 0, 1.5f);
+            char number[16];
+            std::snprintf(number, sizeof(number), "%d", (int)(draggedIndex + 1));
+            const float numberWidth = MeasureText(GetFonts().small, 15.0f, number);
+            rowDraw->AddText(GetFonts().small, 15.0f,
+                             ImVec2(ghostMin.x + 48.0f - numberWidth, ghostY + 15.0f), Colors::Text3,
+                             number);
             TextEllipsis(dragged->title, artistX - (ghostMin.x + 48.0f + 24.0f) - 16.0f,
                          GetFonts().body, Colors::Text,
                          ImVec2(ghostMin.x + 48.0f + 24.0f, ghostY + 11.0f));
@@ -416,7 +429,7 @@ void DrawPlaylistPage(const LibraryStore& store, const StoredPlaylist* playlist,
             const std::string duration = formatDuration(dragged->durationMs);
             const float durationWidth = MeasureText(GetFonts().small, 15.0f, duration);
             rowDraw->AddText(GetFonts().small, 15.0f,
-                             ImVec2(rowX + rowWidth - 30.0f - durationWidth, ghostY + 15.0f),
+                             ImVec2(ghostMin.x + rowWidth - 30.0f - durationWidth, ghostY + 15.0f),
                              Colors::Text2, duration.c_str());
         }
         ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNS);
