@@ -1,6 +1,6 @@
 # BiliMusic · 项目总纲（长期文档）
 
-> 最后更新：2026-12-18 ｜ 当前版本：**C++ 桌面版 v1.1.8** · **安卓版 v1.3.0**
+> 最后更新：2026-12-18 ｜ 当前版本：**C++ 桌面版 v1.1.9** · **安卓版 v1.3.1**（本地构建未发版；GitHub 最新 release 仍为 v1.1.8 / v1.3.0）
 > 本文是**长期文档**：项目结构、约定、发布流程、历史、待办。新 agent 先读 `AGENTS.md`，再读本文。
 > 细节补充：`cpp/docs/HANDOVER-AI.md`（C++，约 26KB，含根因/证据）、`source/HANDOVER.md`（安卓旧稿 2026-11-05，只作参考）。
 > 本文在 `F:/BiliMusic/docs/PROJECT-MASTER.md`，仓库里有同步副本 `cpp/docs/PROJECT-MASTER.md` 与 `source/docs/PROJECT-MASTER.md`。改一处要同步。
@@ -279,3 +279,12 @@
 - 两端改动都是本地 main 提交；**未 bump 版本、未重新打包发布 / 未推 tag**：GitHub v1.1.8 / v1.3.0 仍是旧构建。
 - Android 无真机/模拟器：搜索框、过滤、空态、清空只做了编译 + 31 单测；真机交互待用户确认。
 - Windows 未用 CUA 实测过滤状态下真拖到别位的写库映射（只测了原位回拖 + 纯函数）；代码审核了映射，见 §11 之前记录与 §12.2。
+
+### 12.5 版本 +0.0.1 与 IME 候选框修复（2026-12-18 晚）
+
+- 用户要求两个版本号各 +0.0.1：C++ `1.1.8→1.1.9`、Android `1.3.0→1.3.1` / `versionCode 13→14`；README/ROADMAP/HANDOVER/AGENTS/PROJECT-MASTER 同步。未推 tag、未发 GitHub。
+- 用户实机反馈：在 Windows 搜索框输入中文时，输入法候选条飘到窗口左上角。根因：ImGui 在非 MSVC（MinGW）下 `imgui.cpp:1312` 默认定义 `IMGUI_DISABLE_WIN32_DEFAULT_IME_FUNCTIONS`；`imconfig.h:42` 要 `IMGUI_ENABLE_WIN32_DEFAULT_IME_FUNCTIONS` + `-limm32`。项目既没定义也没链接 → `Platform_SetImeDataFn_DefaultImpl` 是空函数，候选窗不跟光标。
+- 修：`CMakeLists.txt` 的 WIN32 分支 `target_link_libraries(imgui PUBLIC opengl32 imm32)` 且 `target_compile_definitions(imgui PRIVATE IMGUI_ENABLE_WIN32_DEFAULT_IME_FUNCTIONS)`。验证 `build/CMakeFiles/imgui.dir/flags.make` 含该宏、`build/CMakeFiles/bilimusic.dir/linkLibs.rsp` 含 `-limm32`。
+- 构建/打包（按用户要求不跑测试/冒烟）：`build.ps1` 成功；`package.ps1 -SkipBuild -SkipRuntime` → setup 33,754,859 B sha256 `C40EC94313985D68A04546D17278243422EA2CD8E294B5837FA90EDDCB58D5C8`；zip 63,703,221 B sha256 `FDA4894EA319A51E8AA1CAE8040AE7F1401B2BF42DC9AE60EA0CEFFBBAFEE191`。
+- 安装：备份 1.1.8 exe `D:/bilimusic/bilimusic.exe.bak-20261218-194814`（sha 0E9A94B6…），NSIS `/S /D=D:/bilimusic` exit 0 → **DisplayVersion 1.1.9**、filever 1.1.9.0；安装 exe 6,250,568 B sha `720D45F392BB878DF9A8E287344DAD9D5DA7229E87E1537C50A33B96CBFB7D6A` == build exe；日志 19:48:20「bilimusic v1.1.9 启动」；PID 16764。
+- 未做：没有运行自动单元测试/冒烟（用户要求以后由用户自己启动实测）；IME 是否正确定位由用户实机确认。Android 1.3.1/14 只改版本（未重构建 APK）。

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(bilimusic_cpp VERSION 1.1.8 LANGUAGES C CXX)
+project(bilimusic_cpp VERSION 1.1.9 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -33,7 +33,10 @@ target_include_directories(imgui PUBLIC
 )
 target_link_libraries(imgui PUBLIC glfw)
 if (WIN32)
-    target_link_libraries(imgui PUBLIC opengl32)
+    target_link_libraries(imgui PUBLIC opengl32 imm32)
+    # MinGW 下 ImGui 默认禁用 Win32 IME 定位；不启用时中文输入法候选框停在窗口左上角。
+    # 需要同时链接 imm32（上面的 target_link_libraries），否则链接会失败。
+    target_compile_definitions(imgui PRIVATE IMGUI_ENABLE_WIN32_DEFAULT_IME_FUNCTIONS)
 endif()
 
 option(BILIMUSIC_CONSOLE "Build with a console window (development builds)" OFF)

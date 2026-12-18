@@ -1,6 +1,6 @@
 # 路线图（C++ 桌面版）
 
-目标：在保留 Kotlin/Java 版的同时，用 C++ 做一版原生桌面端。**M1–M5 已全部完成，当前版本 v1.1.8，可日常使用。**
+目标：在保留 Kotlin/Java 版的同时，用 C++ 做一版原生桌面端。**M1–M5 已全部完成，当前版本 v1.1.9，可日常使用。**
 
 ## M1 · 工程骨架 + 播放内核（已完成）
 
@@ -75,6 +75,14 @@
 ## 版本号规则（自 v1.1.0 起）
 
 `major.minor.patch`，逢十进一：`1.1.9 → 1.2.0`、`1.9.9 → 2.0.0`。来源只有 `CMakeLists.txt`。
+
+## v1.1.9（2026-12-18）
+
+- [x] 拖动目标位置文字提示（第 N 位 / 原位置 / 原位 / 搜索结果），松手消失；DestinationIndex 纯函数+测试
+- [x] 修拖动浮卡缺 windowPos.x 的坐标位移；UP主表头对齐
+- [x] 歌单内搜索：Ctrl+F、匹配计数、清空、空态；currentSongs 完整队列 vs visibleSongs 仅显示/全选/排序映射
+- [x] Windows IME：CMake 启用 `IMGUI_ENABLE_WIN32_DEFAULT_IME_FUNCTIONS` 并链接 `imm32`，候选框跟随搜索框
+- [x] 版本号 1.1.8 → 1.1.9（本轮先构建/安装，未发 GitHub release）
 
 ## v1.1.8（2026-12-17）
 
