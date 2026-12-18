@@ -1,6 +1,6 @@
 # BiliMusic · 项目总纲（长期文档）
 
-> 最后更新：2026-12-18 ｜ 当前版本：**C++ 桌面版 v1.1.9** · **安卓版 v1.3.1**（本地构建未发版；GitHub 最新 release 仍为 v1.1.8 / v1.3.0）
+> 最后更新：2026-12-18 ｜ 当前版本：**C++ 桌面版 v1.1.9** · **安卓版 v1.3.1**（C++1.1.9 本地已装未发；GitHub 最新 release：C++ v1.1.8 / Android v1.3.1）
 > 本文是**长期文档**：项目结构、约定、发布流程、历史、待办。新 agent 先读 `AGENTS.md`，再读本文。
 > 细节补充：`cpp/docs/HANDOVER-AI.md`（C++，约 26KB，含根因/证据）、`source/HANDOVER.md`（安卓旧稿 2026-11-05，只作参考）。
 > 本文在 `F:/BiliMusic/docs/PROJECT-MASTER.md`，仓库里有同步副本 `cpp/docs/PROJECT-MASTER.md` 与 `source/docs/PROJECT-MASTER.md`。改一处要同步。
@@ -30,6 +30,8 @@
 **source 仓库注意**：本地 `main`（`2187466`）与 `origin/main` 已分叉（ahead 91 / behind 91），是另一条线的历史。**不要 force push，不要试图合并本地 main**。做法：从 `origin/main` 新建分支（如 `fix/android-drag`）→ 提交 → `git push origin HEAD:main`（fast-forward）。当前本地检出就是 `fix/android-drag`（= origin/main）。
 
 ## 2. 当前状态（2026-12-17）
+
+> 2026-12-18 更新：Android v1.3.1 已发布（见 §12.6）；C++ v1.1.9 已本地构建安装，但 GitHub latest release 仍是 v1.1.8。
 
 ### C++ 桌面版 v1.1.8（2026-12-17）
 - Release：https://github.com/amns56780/bili-music-cpp/releases/tag/v1.1.8
@@ -150,7 +152,7 @@
 | `AGENTS.md` | 入口、铁律、常用命令 |
 | 本文 | 长期总纲 |
 | 本文 §11 | 2026-12 双端交互优化与发版全过程：标准、用户决定、实现、验证、遗留 |
-| 本文 §12 | 2026-12-18 后续：拖动目标位置提示、歌单内搜索、当前验证与未发版状态 |
+| 本文 §12 | 2026-12-18 后续：拖动目标位置提示、歌单内搜索、Android v1.3.1 发布 |
 | `cpp/docs/HANDOVER-AI.md` | C++ 细节（架构 / 接口 / 根因记录） |
 | `cpp/docs/ROADMAP.md` | 早期功能规划 |
 | `source/HANDOVER.md` | 安卓旧交接（2026-11-05，过期） |
@@ -282,9 +284,16 @@
 
 ### 12.5 版本 +0.0.1 与 IME 候选框修复（2026-12-18 晚）
 
-- 用户要求两个版本号各 +0.0.1：C++ `1.1.8→1.1.9`、Android `1.3.0→1.3.1` / `versionCode 13→14`；README/ROADMAP/HANDOVER/AGENTS/PROJECT-MASTER 同步。未推 tag、未发 GitHub。
+- 用户要求两个版本号各 +0.0.1：C++ `1.1.8→1.1.9`、Android `1.3.0→1.3.1` / `versionCode 13→14`；README/ROADMAP/HANDOVER/AGENTS/PROJECT-MASTER 同步。随后 Android v1.3.1 已打包发布（见 §12.6）；C++1.1.9 仍未发 GitHub。
 - 用户实机反馈：在 Windows 搜索框输入中文时，输入法候选条飘到窗口左上角。根因：ImGui 在非 MSVC（MinGW）下 `imgui.cpp:1312` 默认定义 `IMGUI_DISABLE_WIN32_DEFAULT_IME_FUNCTIONS`；`imconfig.h:42` 要 `IMGUI_ENABLE_WIN32_DEFAULT_IME_FUNCTIONS` + `-limm32`。项目既没定义也没链接 → `Platform_SetImeDataFn_DefaultImpl` 是空函数，候选窗不跟光标。
 - 修：`CMakeLists.txt` 的 WIN32 分支 `target_link_libraries(imgui PUBLIC opengl32 imm32)` 且 `target_compile_definitions(imgui PRIVATE IMGUI_ENABLE_WIN32_DEFAULT_IME_FUNCTIONS)`。验证 `build/CMakeFiles/imgui.dir/flags.make` 含该宏、`build/CMakeFiles/bilimusic.dir/linkLibs.rsp` 含 `-limm32`。
 - 构建/打包（按用户要求不跑测试/冒烟）：`build.ps1` 成功；`package.ps1 -SkipBuild -SkipRuntime` → setup 33,754,859 B sha256 `C40EC94313985D68A04546D17278243422EA2CD8E294B5837FA90EDDCB58D5C8`；zip 63,703,221 B sha256 `FDA4894EA319A51E8AA1CAE8040AE7F1401B2BF42DC9AE60EA0CEFFBBAFEE191`。
 - 安装：备份 1.1.8 exe `D:/bilimusic/bilimusic.exe.bak-20261218-194814`（sha 0E9A94B6…），NSIS `/S /D=D:/bilimusic` exit 0 → **DisplayVersion 1.1.9**、filever 1.1.9.0；安装 exe 6,250,568 B sha `720D45F392BB878DF9A8E287344DAD9D5DA7229E87E1537C50A33B96CBFB7D6A` == build exe；日志 19:48:20「bilimusic v1.1.9 启动」；PID 16764。
-- 未做：没有运行自动单元测试/冒烟（用户要求以后由用户自己启动实测）；IME 是否正确定位由用户实机确认。Android 1.3.1/14 只改版本（未重构建 APK）。
+- 未做：没有运行自动单元测试/冒烟（用户要求以后由用户自己启动实测）；IME 是否正确定位由用户实机确认。Android 1.3.1/14 随后在 §12.6 单独 build 并发布。
+
+### 12.6 Android v1.3.1 GitHub Release（2026-12-18 晚）
+
+- 用户要求单独打包 Android 1.3.1 并交到 GitHub。只跑 `gradlew :app:assembleRelease`（不跑单测）；BUILD SUCCESSFUL in 14s。
+- APK 18,432,647 B，aapt `versionName='1.3.1' versionCode='14'`，sha256 `A65F0EC63C0F7DEF08DA59CAFD83136562D308C7F3E1053CF7486EE13975A19F`；已复制 `tools/bilimusic-1.3.1.apk`（同哈希），notes `tools/release-notes-v1.3.1.md`。
+- tag `v1.3.1` → `4b455eb`（= 当时 source main），已 push；`gh release create v1.3.1` → https://github.com/amns56780/bili-music/releases/tag/v1.3.1 ；资产 `bilimusic-1.3.1.apk` 18,432,647 B digest `sha256:a65f0ec63c0f7def08da59cafd83136562d308c7f3e1053cf7486ee13975a19f` == 本地；release list 显示 **Latest**。tag v1.3.0 未动。
+- C++ v1.1.9 仍未发布（最新 tag 仍 v1.1.8）。Android 1.3.1 未做真机验收。
