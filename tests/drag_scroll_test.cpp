@@ -26,5 +26,11 @@ int main() {
     // 卡顿帧的 dt 被封顶。
     assert(near(ScrollDelta(bottom, top, bottom, 5.0f), kMaxSpeedPxPerSec * kMaxFrameSeconds));
     assert(near(ScrollVelocity(500.0f, 100.0f, 100.0f), 0.0f));
+
+    // 落点序号：insertionIndex 是“插到第几行之前”的删前坐标。
+    assert(DestinationIndex(5, 5) == 5);   // 原位
+    assert(DestinationIndex(5, 6) == 5);   // 原位之后 = 不动
+    assert(DestinationIndex(5, 2) == 2);   // 往前拖
+    assert(DestinationIndex(5, 9) == 8);   // 往后拖：先删源要 -1
     return 0;
 }

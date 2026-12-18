@@ -57,6 +57,6 @@ void DrawPlaylistPage(const LibraryStore& store, const StoredPlaylist* playlist,
                       bool selectMode, const std::set<long long>& selectedSongIds,
                       float contentWidth, float contentHeight, PlaylistPageActions* actions,
                       const char* statusText, bool statusIsError, char* searchText,
-                      int searchCapacity);
+                      int searchCapacity, bool* searchFocusRequested = nullptr);
 
 }  // namespace Ui

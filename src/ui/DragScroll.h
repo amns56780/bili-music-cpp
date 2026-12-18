@@ -31,4 +31,11 @@ inline float ScrollDelta(float pointerY, float top, float bottom, float deltaSec
     return ScrollVelocity(pointerY, top, bottom, edgePx, maxSpeedPxPerSec) * dt;
 }
 
+// 拖动落点用“插到第几行之前”的 insertionIndex 表示：先删源、再插入。
+// 返回松手后的最终下标（0 基）；原位或插到原位之后都是 fromIndex，即 no-op。
+inline int DestinationIndex(int fromIndex, int insertionIndex) {
+    if (fromIndex < 0) return insertionIndex;
+    return insertionIndex > fromIndex ? insertionIndex - 1 : insertionIndex;
+}
+
 }  // namespace Ui::DragScroll

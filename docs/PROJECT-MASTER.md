@@ -1,6 +1,6 @@
 # BiliMusic · 项目总纲（长期文档）
 
-> 最后更新：2026-12-17 ｜ 当前版本：**C++ 桌面版 v1.1.8** · **安卓版 v1.3.0**
+> 最后更新：2026-12-18 ｜ 当前版本：**C++ 桌面版 v1.1.8** · **安卓版 v1.3.0**
 > 本文是**长期文档**：项目结构、约定、发布流程、历史、待办。新 agent 先读 `AGENTS.md`，再读本文。
 > 细节补充：`cpp/docs/HANDOVER-AI.md`（C++，约 26KB，含根因/证据）、`source/HANDOVER.md`（安卓旧稿 2026-11-05，只作参考）。
 > 本文在 `F:/BiliMusic/docs/PROJECT-MASTER.md`，仓库里有同步副本 `cpp/docs/PROJECT-MASTER.md` 与 `source/docs/PROJECT-MASTER.md`。改一处要同步。
@@ -150,6 +150,7 @@
 | `AGENTS.md` | 入口、铁律、常用命令 |
 | 本文 | 长期总纲 |
 | 本文 §11 | 2026-12 双端交互优化与发版全过程：标准、用户决定、实现、验证、遗留 |
+| 本文 §12 | 2026-12-18 后续：拖动目标位置提示、歌单内搜索、当前验证与未发版状态 |
 | `cpp/docs/HANDOVER-AI.md` | C++ 细节（架构 / 接口 / 根因记录） |
 | `cpp/docs/ROADMAP.md` | 早期功能规划 |
 | `source/HANDOVER.md` | 安卓旧交接（2026-11-05，过期） |
@@ -244,3 +245,37 @@
 - **同类的表头 bug**：`UP主` 表头原先 `abs(artistX)` 多加了一次 windowPos.x（行内歌手上 x=702、表头 x=943）；改为 `ImVec2(artistX, windowPos.y + tableTop + 9)` 后与行对齐。标题/时长表头原本正确。
 - **实测**：重新 `build.ps1` → 停进程 → 备份旧 exe → 覆盖 `D:/bilimusic/bilimusic.exe`（sha256 `DFFA194845D2DAA7EE945391D4C938D52DBF6E3213C93F9086F162403508CC4B`）→ 重启。CUA 把窗口置前后，系统鼠标在列表第 2 行向上轻拖 8px：截图里浮卡显示「2」+ `【2022动物园拜年祭单品】我还年轻 我还年轻` + `沈默沈默` + `5:51`，横跨 262..1207，没有越过侧栏；松手在原位，`playlists.json` 的 sha256/mtime 都不变（no-op）。
 - **状态**：这是 v1.1.8 发布后的本地补丁，只 commit/push main；没有 bump 版本、没有重做 GitHub release（v1.1.8 的 setup/zip 仍是补丁前构建）。要发布修正版，可下一步走 1.1.9。
+
+---
+
+## 12. 2026-12-18 后续：拖动目标位置提示 + 歌单内搜索
+
+用户反馈：「电脑端拖动的时候没有目标位置的提示框了」，并要求「同时给两端添加一个歌单内搜索单曲的功能，方便操作」。
+
+### 12.1 背景
+
+- 拖动目前只有红色插入线 / 空槽 / 跟手浮卡，没有文字提示框；旧 v1.1.7 也没有，这次补上而非恢复。
+- Windows 原来已有搜索框（`playlistSearch_` + `currentSongs()` 按标题/UP 主过滤）。但 `currentSongs()` 同时被下一首、随机、预取、队列使用，**搜一下会改变整条播放队列**；搜索的「体验」也不完整（无计数/清空/空态）。
+- Android 完全没有歌单内搜索。
+
+### 12.2 Windows 改动（C++）
+
+- `src/ui/DragScroll.h` 新增 `DestinationIndex(from, insertionIndex)`（插入位→松手后的最终下标：原位/原位之后都是原位），`tests/drag_scroll_test.cpp` 加 4 条断言，`drag_scroll_test` 通过。
+- 拖动时用 `ImGui::SetTooltip` 显示两行：「目标位置：第 N 位」「原位置：第 M 位」；搜索中写「搜索结果第 N 位」；原位显示「（原位）」。目标一变就更新，松手自动消失。用 `draggedIndex` 同时画浮卡序号。
+- 拆分歌单：`App::currentSongs()` 恢复完整歌单（playFirstPlayable/shuffle/stepSong/rebuildShuffleOrder/预取/队列都安全），新增 `App::visibleSongs()` 才过滤；`DrawPlaylistPage` 传 `visibleSongs()`、`selectAll` 用 `visibleSongs()`、过滤后排序映射用 `visibleSongs()`。
+- 搜索 UI 在顶部：占位改为「搜索歌曲 / UP 主（Ctrl+F）」，输入后显示「匹配 N / 总数 首」+「清空」GhostButton，零结果显示独立空态；`Ctrl+F` 设置 `playlistSearchFocusPending_`，下一帧 `SetKeyboardFocusHere()`；切歌单（`selectPlaylist`）清空搜索。窄窗口过滤后搜索框宽度阈值从 160 降到 60，避免刚打完字输入框消失、无法清空。
+- 实测（CUA 系统鼠标/键盘，窗口 focused）：第 2 行拖到第 3 位时提示「目标位置：第 3 位 / 原位置：第 2 位」，拖回原位提示「第 2 位（原位）」，松手提示消失；`playlists.json` hash 不变。Ctrl+F 后直接输入 `2022` → 「匹配 1 / 27 首」且列表只剩该曲；点「清空」恢复 27 首；输入 `zzzz` → 「匹配 0 / 27 首」+「没有找到匹配的曲目……」空态；再清空恢复正常。
+- 安装：重构建 `build/bilimusic.exe` → 停旧进程 → 备份 `D:/bilimusic/bilimusic.exe.bak-20261218-193058`（DFFA1948…）→ 覆盖 → 重启；当前 exe sha256 `0E9A94B6B89EF75B3B90E08D31BD43D8C930EFEDA8BC2972F91D270162840464`，大小 6,249,152 B，DisplayVersion 1.1.8。
+
+### 12.3 Android 改动（Kotlin）
+
+- `SongDragMath.kt`：`filterSongsByQuery`（标题或 UP 主，trim、英文忽略大小写，空查询原对象返回）；`fullMoveIndexForFilteredDrag`（可见最终下标→完整歌单 moveSong 下标；拖到结果末尾锚在上一个可见项后，不跑到全表最后；原位返回 null）；`SongDragMathTest.kt` 加 2 个测试。
+- `PlaylistDetailScreen.kt`：`rememberSaveable` 的 `searchQuery`、`visibleSongs`、`visiblePendingSongs`；在 `PlaylistHeader` 后插入 `PlaylistSearchField`（OutlinedTextField、搜索图标、× 清空、下方「匹配 N / 总数 首」/未找到）；无结果用独立 `EmptyState`；全选/反选只传 `visibleIds`；`playAt` 仍用 `uiState.songs` 的完整下标；框选/拖动预览/上移下移都走可见列表 → `fullMoveIndexForFilteredDrag` → `moveSong`。
+- `PlaylistDetailViewModel.kt`：`selectAllSongs(visibleIds)` / `invertSelection(visibleIds)` 带默认参数（默认全量），搜索时 Screen 传可见 id；隐藏的已选 id 在反选时保留。
+- 验证：`gradlew :app:testDebugUnitTest :app:assembleRelease` → **BUILD SUCCESSFUL**；5 个测试 XML 共 **31 tests，0 failures/errors**；aapt versionCode 13 / versionName 1.3.0；新 APK 18,432,647 B，sha256 `82B12D70BC0C74B7CB6E8A66708E14B742B5A0B8F30BBD414EF83103E6F34B6D`（未发版 / 未上 GitHub）。
+
+### 12.4 状态与未做
+
+- 两端改动都是本地 main 提交；**未 bump 版本、未重新打包发布 / 未推 tag**：GitHub v1.1.8 / v1.3.0 仍是旧构建。
+- Android 无真机/模拟器：搜索框、过滤、空态、清空只做了编译 + 31 单测；真机交互待用户确认。
+- Windows 未用 CUA 实测过滤状态下真拖到别位的写库映射（只测了原位回拖 + 纯函数）；代码审核了映射，见 §11 之前记录与 §12.2。

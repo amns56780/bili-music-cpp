@@ -465,7 +465,12 @@ const StoredPlaylist* App::currentPlaylist() const {
 }
 
 std::vector<const StoredSong*> App::currentSongs() const {
-    std::vector<const StoredSong*> songs = store_.songsOf(selectedPlaylistId_);
+    // 搜索是显示层过滤：完整歌单永远是下一首/随机/预取/播放队列的来源。
+    return store_.songsOf(selectedPlaylistId_);
+}
+
+std::vector<const StoredSong*> App::visibleSongs() const {
+    std::vector<const StoredSong*> songs = currentSongs();
     if (playlistSearchText_.empty()) return songs;
     // 歌单内搜索：标题 / UP 主 子串匹配（ASCII 不区分大小写，中文按原样）
     std::string needle = playlistSearchText_;
@@ -492,6 +497,10 @@ const StoredSong* App::findSong(long long songId) const {
 void App::selectPlaylist(long long playlistId) {
     selectedPlaylistId_ = playlistId;
     playingSongId_ = -1;
+    // 歌单内搜索属于当前歌单：切歌单时清空，避免旧关键词把新歌单滤成空。
+    playlistSearchText_.clear();
+    playlistSearch_[0] = '\0';
+    playlistSearchFocusPending_ = false;
 }
 
 void App::postAsync(AsyncEvent event) {
@@ -4141,6 +4150,11 @@ void App::draw() {
         ImGui::IsKeyPressed(ImGuiKey_Z, false)) {
         undoLastOperation();
     }
+    // Ctrl+F：下一帧把焦点给歌单内搜索框。正在输入其它文本时不抢焦点。
+    if (!immersiveOpen_ && io.KeyCtrl && !io.WantTextInput && selectedPlaylistId_ >= 0 &&
+        ImGui::IsKeyPressed(ImGuiKey_F, false)) {
+        playlistSearchFocusPending_ = true;
+    }
     // Esc 先退出多选（再按才轮到其它 Esc 行为）；输入框/弹窗中让给它们。
     if (!immersiveOpen_ && selectMode_ && !io.WantTextInput &&
         !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel) &&
@@ -4206,9 +4220,10 @@ void App::draw() {
     ImGui::BeginChild("##content", ImVec2(io.DisplaySize.x - sidebarWidth, mainHeight),
                       ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
     Ui::PlaylistPageActions pageActions;
-    Ui::DrawPlaylistPage(store_, currentPlaylist(), currentSongs(), playingSongId_, selectMode_,
+    Ui::DrawPlaylistPage(store_, currentPlaylist(), visibleSongs(), playingSongId_, selectMode_,
                          selectedSongIds_, io.DisplaySize.x - sidebarWidth, mainHeight, &pageActions,
-                         nullptr, false, playlistSearch_, (int)sizeof(playlistSearch_));
+                         nullptr, false, playlistSearch_, (int)sizeof(playlistSearch_),
+                         &playlistSearchFocusPending_);
     // 搜索框内容同步到过滤字符串（空串 = 不过滤）
     if (playlistSearchText_ != playlistSearch_) playlistSearchText_ = playlistSearch_;
     ImGui::EndChild();
@@ -4316,7 +4331,8 @@ void App::draw() {
         }
     }
     if (pageActions.selectAll) {
-        for (const StoredSong* song : currentSongs()) selectedSongIds_.insert(song->id);
+        // 全选只选当前搜索结果里看得到的曲目。
+        for (const StoredSong* song : visibleSongs()) selectedSongIds_.insert(song->id);
     }
     if (pageActions.clearSelection) selectedSongIds_.clear();
     if (pageActions.setSelection) {
@@ -4329,7 +4345,7 @@ void App::draw() {
             // 搜索时行号是过滤后列表的下标，moveSongWithinPlaylist 用的是整张歌单的
             // 插入位。把落点换算回全量顺序：落点前那一首的完整下标；落点是末尾就
             // 放在最后一首可见曲目之后，而不是整张歌单的最后。
-            const std::vector<const StoredSong*> visible = currentSongs();
+            const std::vector<const StoredSong*> visible = visibleSongs();
             const std::vector<const StoredSong*> allSongs = store_.songsOf(selectedPlaylistId_);
             auto fullIndexOf = [&allSongs](long long id) {
                 for (int i = 0; i < (int)allSongs.size(); ++i) {

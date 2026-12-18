@@ -397,3 +397,25 @@ sourceType 语义：FAV（收藏夹）/ TOVIEW（稍后再看）/ UPLOAD（UP主
 - 顺带修表头：`UP主` 原来用 `abs(artistX)`，而 `artistX` 本身已是屏幕 x，结果表头比行里歌手（702）右偏 240（943）；改为 `ImVec2(artistX, windowPos.y + tableTop + 9)` 后与行对齐。标题/时长表头原本就是对的。
 - 验证：`build.ps1` → 备份旧 exe → 覆盖 D:/bilimusic（sha `DFFA1948…`）→ 重启；CUA 把窗口置前后，用系统鼠标在第 2 行向上轻拖 8px：浮卡显示 `2` + 标题 + UP主 + `5:51`，左右边界=262..1207，松手原位后 `playlists.json` hash 与 mtime 不变。
 - **这是发版后补丁，未 bump 版本 / 未重发 GitHub**：v1.1.8 release 的两个资产仍是原构建。要公开修正版需另走 `1.1.9` 的 bump → package → main/tag/release 流程。
+
+---
+
+## 14. 2026-12-18：拖动目标提示 + 歌单内搜索
+
+### 14.1 拖动目标提示
+
+- 新纯函数 `Ui::DragScroll::DestinationIndex(fromIndex, insertionIndex)`：`insertionIndex` 是“插到第几行前”的删前坐标；`> from` 要 -1；原位/原位之后最终等于 from。`tests/drag_scroll_test.cpp` 有断言。
+- `PlaylistPage.cpp` 的 `if (dragSongActive)` 中提前求 `draggedIndex`；浮卡画完后 `ImGui::SetTooltip("目标位置：第 %d 位…\n原位置：第 %d 位")`；`filtering` 时写“搜索结果第 N 位”；` DestinationIndex` 为 from 时加「（原位）」。松手 dragSongActive=false 自动消失。
+
+### 14.2 歌单内搜索（重要：currentSongs 永远是完整歌单）
+
+- `App::currentSongs()` **不再过滤**；`App::visibleSongs()` 才应用 `playlistSearchText_`。`DrawPlaylistPage`、`selectAll`、过滤后 reorder 的 `visible` 映射三处用 `visibleSongs()`；播放/下一首/随机/预取/队列/封面候选/backfill 继续用 `currentSongs()`。**以后加功能别把 visibleSongs 传进队列逻辑**。
+- `DrawPlaylistPage` 签名末增 `bool* searchFocusRequested = nullptr`；`App` 新增 `playlistSearchFocusPending_`，`draw()` 在 `!io.WantTextInput` 时处理 Ctrl+F 并设 true；页面发 `ImGui::SetKeyboardFocusHere()` 后清 flag。
+- 搜索控件：`InputTextWithHint("##playlist_search", "搜索歌曲 / UP 主（Ctrl+F）")`；有字时显示 `匹配 {songs.size()} / {store.songCount} 首`，并在左侧画 GhostButton「清空」（`search_clear`）；过滤后宽度阈值 60（未过滤 160），防止窄窗口输入后搜索框消失。`selectPlaylist` 清空 `playlistSearch_` 与 text。
+- 空列表（`songs.empty()`）区分 `filtering`：有 query 显示「没有找到匹配的曲目。换个关键词，或点上方「清空」。」而非「这个歌单还没有曲目。」
+- 实测：CUA system mouse 拖到第3位→tooltip「目标位置：第3位 / 原位置：第2位」，拖回→「第2位（原位）」，松手消失，playlists.json hash 不变；Ctrl+F 后直接 type 2022→匹配1/27；清空→27；zzzz→匹配0/27+空态；再清空。
+
+### 14.3 结果 & 状态
+
+- 安装 D:/bilimusic sha256 `0E9A94B6B89EF75B3B90E08D31BD43D8C930EFEDA8BC2972F91D270162840464`（6,249,152 B）；旧备份 `bilimusic.exe.bak-20261218-193058`（DFFA…）；DisplayVersion 1.1.8（未 bump）。
+- 同一轮 Android 用 `filterSongsByQuery` / `fullMoveIndexForFilteredDrag`（见 `SongDragMath.kt`）；31/31 tests；APK 82B12D70…（1.3.0/13，未发版）。

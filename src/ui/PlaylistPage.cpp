@@ -55,7 +55,7 @@ void DrawPlaylistPage(const LibraryStore& store, const StoredPlaylist* playlist,
                       bool selectMode, const std::set<long long>& selectedSongIds,
                       float contentWidth, float contentHeight, PlaylistPageActions* actions,
                       const char* statusText, bool statusIsError, char* searchText,
-                      int searchCapacity) {
+                      int searchCapacity, bool* searchFocusRequested) {
     const ImVec2 windowPos = ImGui::GetWindowPos();
     auto abs = [&](float x, float y) { return ImVec2(windowPos.x + x, windowPos.y + y); };
     ImDrawList* draw = ImGui::GetWindowDrawList();
@@ -104,23 +104,49 @@ void DrawPlaylistPage(const LibraryStore& store, const StoredPlaylist* playlist,
     ImGui::SetCursorPos(ImVec2(buttonX, buttonY));
     if (GhostButton("select_mode", "多选")) actions->toggleSelectMode = true;
     buttonX += ImGui::GetItemRectSize().x + 4.0f;
+    const bool filtering = searchText != nullptr && searchText[0] != '\0';
+    const size_t totalSongs = store.songCount(playlist->id);
     // 歌单内搜索：右对齐在按钮行末尾。窗口变窄时按剩余空间收缩，
     // 再窄（< 160px）就干脆不画，避免压住「多选 / 更多」按钮（缩放适配问题）。
     float searchWidth = 0.0f;
     if (searchText != nullptr && searchCapacity > 0) {
         const float room = infoX + infoWidth - (buttonX + 34.0f + 12.0f);
-        searchWidth = std::min(240.0f, room - 8.0f);
-        if (searchWidth < 160.0f) {
+        const std::string countText =
+            filtering ? "匹配 " + std::to_string(songs.size()) + " / " +
+                            std::to_string(totalSongs) + " 首"
+                      : std::string();
+        const float countWidth = filtering ? MeasureText(GetFonts().small, 15.0f, countText) : 0.0f;
+        const float clearButtonWidth =
+            filtering ? MeasureText(GetFonts().body, 18.0f, "清空") + 26.0f : 0.0f;
+        const float extras = filtering ? countWidth + 12.0f + clearButtonWidth + 8.0f : 0.0f;
+        searchWidth = std::min(240.0f, room - 8.0f - extras);
+        // 未搜索时沿用 <160 就隐藏的自适应；已搜索必须保留输入框，
+        // 否则窄窗口里刚打完字搜索框消失、连「清空」都点不到。
+        if (searchWidth < (filtering ? 60.0f : 160.0f)) {
             searchWidth = 0.0f;
         } else {
-            ImGui::SetCursorPos(ImVec2(infoX + infoWidth - searchWidth, buttonY + 1.0f));
+            const float searchX = infoX + infoWidth - searchWidth;
+            if (searchFocusRequested != nullptr && *searchFocusRequested) {
+                ImGui::SetKeyboardFocusHere();
+                *searchFocusRequested = false;
+            }
+            ImGui::SetCursorPos(ImVec2(searchX, buttonY + 1.0f));
             ImGui::PushStyleColor(ImGuiCol_FrameBg, Colors::TagBg);
             ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10.0f, 7.0f));
             ImGui::SetNextItemWidth(searchWidth);
-            ImGui::InputTextWithHint("##playlist_search", "搜索歌单内歌曲 / UP 主",
-                                     searchText, (size_t)searchCapacity);
+            ImGui::InputTextWithHint("##playlist_search", "搜索歌曲 / UP 主（Ctrl+F）", searchText,
+                                     (size_t)searchCapacity);
             ImGui::PopStyleVar();
             ImGui::PopStyleColor();
+            if (filtering) {
+                // 结果计数 + 一键清空，紧贴在搜索框左边。
+                const float clearX = searchX - 8.0f - clearButtonWidth;
+                const float countX = clearX - 12.0f - countWidth;
+                draw->AddText(GetFonts().small, 15.0f, abs(countX, buttonY + 10.0f), Colors::Text3,
+                              countText.c_str());
+                ImGui::SetCursorPos(ImVec2(clearX, buttonY + 3.0f));
+                if (GhostButton("search_clear", "清空", 0, 28.0f)) searchText[0] = '\0';
+            }
         }
     }
     // 「更多」放完后若还留出搜索空间，搜索框右对齐在末尾；否则搜索已在上方隐藏
@@ -224,7 +250,8 @@ void DrawPlaylistPage(const LibraryStore& store, const StoredPlaylist* playlist,
     ImDrawList* rowDraw = ImGui::GetWindowDrawList();
     if (songs.empty()) {
         ImGui::SetCursorPos(ImVec2(20.0f, 30.0f));
-        TextBodySm("这个歌单还没有曲目。");
+        TextBodySm(filtering ? "没有找到匹配的曲目。换个关键词，或点上方「清空」。"
+                             : "这个歌单还没有曲目。");
     }
     for (size_t i = 0; i < songs.size(); ++i) {
         const StoredSong& song = *songs[i];
@@ -373,6 +400,13 @@ void DrawPlaylistPage(const LibraryStore& store, const StoredPlaylist* playlist,
     int dragTargetIndex = -1;
     if (dragSongActive) {
         autoScrollNearEdge();
+        int draggedIndex = -1;
+        for (size_t i = 0; i < songs.size(); ++i) {
+            if (songs[i]->id == dragSongId) {
+                draggedIndex = (int)i;
+                break;
+            }
+        }
         // 目标 = 「插入到第几行之前」，默认追加到末尾（rowHits.size()）
         dragTargetIndex = (int)rowHits.size();
         for (size_t i = 0; i < rowHits.size(); ++i) {
@@ -394,15 +428,7 @@ void DrawPlaylistPage(const LibraryStore& store, const StoredPlaylist* playlist,
             rowDraw->AddRect(hit.min, hit.max, Colors::Divider, Dimens::RadiusRow, 0, 1.0f);
             break;
         }
-        size_t draggedIndex = 0;
-        const StoredSong* dragged = nullptr;
-        for (size_t idx = 0; idx < songs.size(); ++idx) {
-            if (songs[idx]->id == dragSongId) {
-                dragged = songs[idx];
-                draggedIndex = idx;
-                break;
-            }
-        }
+        const StoredSong* dragged = draggedIndex >= 0 ? songs[(size_t)draggedIndex] : nullptr;
         if (dragged != nullptr) {
             const float ghostY = mouse.y - dragGrabOffsetY;
             // 这个 drawlist 用屏幕坐标：rowX 是 content 窗口的局部 x，必须加 windowPos.x；
@@ -431,6 +457,18 @@ void DrawPlaylistPage(const LibraryStore& store, const StoredPlaylist* playlist,
             rowDraw->AddText(GetFonts().small, 15.0f,
                              ImVec2(ghostMin.x + rowWidth - 30.0f - durationWidth, ghostY + 15.0f),
                              Colors::Text2, duration.c_str());
+        }
+        if (draggedIndex >= 0) {
+            // 用插入位算松手后的最终位置（0 基）。原位 / 原位后面都是原位。
+            const int destination = DragScroll::DestinationIndex(draggedIndex, dragTargetIndex);
+            const char* same = destination == draggedIndex ? "（原位）" : "";
+            if (filtering) {
+                ImGui::SetTooltip("目标位置：搜索结果第 %d 位%s\n原位置：第 %d 位", destination + 1, same,
+                                  draggedIndex + 1);
+            } else {
+                ImGui::SetTooltip("目标位置：第 %d 位%s\n原位置：第 %d 位", destination + 1, same,
+                                  draggedIndex + 1);
+            }
         }
         ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNS);
         if (mouseReleased) {

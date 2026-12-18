@@ -141,7 +141,10 @@ private:
     bool reloadCurrentMediaAt(double positionMs, bool resumeIfPlaying);
     void setStatus(const std::string& text, bool isError = false);
     const StoredPlaylist* currentPlaylist() const;
+    // 完整歌单。搜索只过滤界面，不改播放/下一首/随机/预取队列。
     std::vector<const StoredSong*> currentSongs() const;
+    // 当前歌单内搜索过滤后的可见曲目，只给列表/全选/过滤状态下的排序映射。
+    std::vector<const StoredSong*> visibleSongs() const;
     const StoredSong* findSong(long long songId) const;
 
     void startOnlinePlay(const StoredSong& song);
@@ -377,6 +380,7 @@ private:
     // 歌单内搜索（空 = 不过滤）
     char playlistSearch_[128] = {};
     std::string playlistSearchText_;
+    bool playlistSearchFocusPending_ = false;  // Ctrl+F：下一帧把焦点给搜索框
     // 设置 / 卸载
     bool settingsDialogRequested_ = false;
     bool uninstallDialogRequested_ = false;
