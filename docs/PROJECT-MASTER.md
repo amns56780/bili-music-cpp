@@ -329,3 +329,12 @@
 - 新 APK：`F:\BiliMusic\tools\bilimusic-1.3.1-audio-guard.apk`，18,432,647 B，sha256 `D95954C520E713821A249659BFB2762E60BFFB58E4608A0CBABF408ECC6EB817`；aapt versionName `1.3.1` / versionCode `14`（版本号未变，未发 GitHub）。
 - 现有 GitHub v1.3.1 release 资产仍是上一版（sha A65F0EC6…），**未覆盖**；`F:\BiliMusic\tools\bilimusic-1.3.1.apk` 也还是旧版。测试请装新 `audio-guard.apk`。
 - **未真机验证**：蓝牙断连/麦克风占用需要在手机上实测；用户按之前约定自己启动测试，有问题反馈。
+
+### 13.4 微信语音录制开头漏音：延迟分析与先静音优化（2026-12-20 晚）
+
+- 用户复测反馈：蓝牙断连已经没问题；但在微信使用语音（发语音消息）时，暂停还是有一点延迟，语音消息开头约 1 秒仍有音乐。
+- 排查：当前逻辑等系统 `AudioManager.AudioRecordingCallback` 报告有活跃录音配置后才暂停。这个回调是普通 App 在**不自己占用/监听麦克风**情况下能拿到的最早公开信号之一；它只会在系统已经认定录音开始后触发，回调之前的时间 App 无法预知。
+- 对照 Media3 1.5.1 源码：`DefaultAudioSink.pause()` 最终是 `AudioTrack.pause()`；`setVolume()` 是直接 `audioTrack.setVolume()`。`ExoPlayerImpl.setVolume` 走 renderer 消息，`setPlayWhenReady` 也经 playback thread。网易云始终申请音频焦点（APK 里 `Ljb0/c.a` 调 `requestAudioFocus`），如果微信开录前先请求焦点，它可通过 AudioFocusManager 更早暂停；BM 的「与其他 App 同时播放」默认不申请焦点（历史设计，FR-6），所以不能靠焦点提前知道。未改动这个默认行为。
+- 优化（PlaybackService）：`pauseForRecording()` 里先保存 `player.volume`、把 `player.volume = 0f`，再 `player.pause()`；录音配置变空时 `restoreRecordingVolume()` 无条件恢复原音量，避免用户期间点暂停后被永久静音。这个改动压缩「回调已经到达 → AudioTrack 真正停下」的尾音，不改变蓝牙断连保护，也不增加权限。
+- **仍不能保证为 0**：如果 1 秒漏音主要发生在系统回调到达之前，普通 App 层无法消除；若测试时连着蓝牙耳机，A2DP/SCO 切换和输出缓冲还可能有额外延迟。若 v2 仍明显漏音，下一步需要用户提供手机型号/Android 版本、是否连蓝牙耳机，并评估是否临时改走音频焦点方案（会改变同时播放体验，需用户同意）。
+- 验证：只 `gradlew :app:assembleRelease`（不跑单测/冒烟）；BUILD SUCCESSFUL in 49s。aapt 仍 `versionName=1.3.1` / `versionCode=14`；`F:\BiliMusic\tools\bilimusic-1.3.1-audio-guard-v2.apk`，18,432,647 B，sha256 `F911F72F863D3DD99AB1280BE20227670F63DC107BC37A5C855981C37A4A6174`。上一版 `audio-guard.apk`（D959…）和 GitHub v1.3.1 附件未覆盖；**未真机验证，等用户装 v2 反馈**。
