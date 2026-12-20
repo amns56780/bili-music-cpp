@@ -1,6 +1,6 @@
 # BiliMusic · 项目总纲（长期文档）
 
-> 最后更新：2026-12-20 ｜ 当前版本：**C++ 桌面版 v1.1.9** · **安卓版 v1.3.2**（C++1.1.9 本地已装未发；GitHub 最新 release：C++ v1.1.8 / Android v1.3.2）
+> 最后更新：2026-12-20 ｜ 当前版本：**C++ 桌面版 v1.1.9** · **安卓版 v1.3.2**（GitHub 最新 release：C++ v1.1.9 / Android v1.3.2）
 > 本文是**长期文档**：项目结构、约定、发布流程、历史、待办。新 agent 先读 `AGENTS.md`，再读本文。
 > 细节补充：`cpp/docs/HANDOVER-AI.md`（C++，约 26KB，含根因/证据）、`source/HANDOVER.md`（安卓旧稿 2026-11-05，只作参考）。
 > 本文在 `F:/BiliMusic/docs/PROJECT-MASTER.md`，仓库里有同步副本 `cpp/docs/PROJECT-MASTER.md` 与 `source/docs/PROJECT-MASTER.md`。改一处要同步。
@@ -29,20 +29,20 @@
 
 **source 仓库注意**：本地 `main`（`2187466`）与 `origin/main` 已分叉（ahead 91 / behind 91），是另一条线的历史。**不要 force push，不要试图合并本地 main**。做法：从 `origin/main` 新建分支（如 `fix/android-drag`）→ 提交 → `git push origin HEAD:main`（fast-forward）。当前本地检出就是 `fix/android-drag`（= origin/main）。
 
-## 2. 当前状态（2026-12-17）
+## 2. 当前状态（2026-12-20）
 
-> 2026-12-18 更新：Android v1.3.1 已发布（见 §12.6）；C++ v1.1.9 已本地构建安装，但 GitHub latest release 仍是 v1.1.8。
+> 2026-12-20 更新：C++ v1.1.9 已发布（见 §14）；Android v1.3.2 已发布（见 §13.6）。
 
-### C++ 桌面版 v1.1.8（2026-12-17）
-- Release：https://github.com/amns56780/bili-music-cpp/releases/tag/v1.1.8
-- `bilimusic-cpp-setup.exe` 33,750,887 B · sha256 `E9B2D99E2B9BD3983BCB26C56081663F4F6B2C17664467BF001D6CDA81FC113E`
-- `bilimusic-cpp-portable-win64.zip` 63,700,872 B · sha256 `DE3BB46DA526733156ABFDF99EC2D3F9070441E8B9F1AEDD038D3B1D49D54BEF`
-- 已安装到 `D:/bilimusic`；注册表 `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\bilimusic` 的 DisplayVersion = 1.1.8；`cpp-app.log` 有「bilimusic v1.1.8 启动」
+### C++ 桌面版 v1.1.9（2026-12-20）
+- Release：https://github.com/amns56780/bili-music-cpp/releases/tag/v1.1.9
+- `bilimusic-cpp-setup.exe` 33,754,859 B · sha256 `C40EC94313985D68A04546D17278243422EA2CD8E294B5837FA90EDDCB58D5C8`
+- `bilimusic-cpp-portable-win64.zip` 63,703,221 B · sha256 `FDA4894EA319A51E8AA1CAE8040AE7F1401B2BF42DC9AE60EA0CEFFBBAFEE191`
+- 已安装到 `D:/bilimusic`；DisplayVersion = 1.1.9；`cpp-app.log` 有「bilimusic v1.1.9 启动」
 
-### 安卓版 v1.3.0（2026-12-17）
-- Release：https://github.com/amns56780/bili-music/releases/tag/v1.3.0
-- `bilimusic-1.3.0.apk` 18,432,647 B · sha256 `5A31D97E031649C8AFCC49A90DB18D0CD63EC4E5B2E5149870A25390E3E39201`（versionCode 13 / versionName 1.3.0）
-- tag 指向 `91672d0`（= origin/main）
+### 安卓版 v1.3.2（2026-12-20）
+- Release：https://github.com/amns56780/bili-music/releases/tag/v1.3.2
+- `bilimusic-1.3.2.apk` 18,432,647 B · sha256 `3E9B56E372F3A4E13A89E7618FE04D553722DD2AC63B55A3601CC7BCAAA5B7AC`（versionCode 15 / versionName 1.3.2）
+- tag 指向 `31e8d80`（发布 commit；main 后续为 docs commit）
 
 ## 3. 架构速览
 
@@ -158,6 +158,8 @@
 | 本文 | 长期总纲 |
 | 本文 §11 | 2026-12 双端交互优化与发版全过程：标准、用户决定、实现、验证、遗留 |
 | 本文 §12 | 2026-12-18 后续：拖动目标位置提示、歌单内搜索、Android v1.3.1 发布 |
+| 本文 §13 | 2026-12-20：Android 蓝牙/麦克风自动暂停、ColorOS 多应用同播覆盖排查、Android v1.3.2 发布 |
+| 本文 §14 | 2026-12-20：C++ v1.1.9 GitHub Release |
 | `cpp/docs/HANDOVER-AI.md` | C++ 细节（架构 / 接口 / 根因记录） |
 | `cpp/docs/ROADMAP.md` | 早期功能规划 |
 | `source/HANDOVER.md` | 安卓旧交接（2026-11-05，过期） |
@@ -356,3 +358,12 @@
 - 构建：只 `gradlew :app:assembleRelease`（不跑自动测试），BUILD SUCCESSFUL in 1m 4s；aapt `versionName=1.3.2 / versionCode=15`；APK 18,432,647 B，sha256 `3E9B56E372F3A4E13A89E7618FE04D553722DD2AC63B55A3601CC7BCAAA5B7AC`；`tools/bilimusic-1.3.2.apk` 同哈希；release notes `tools/release-notes-v1.3.2.md`。
 - 实机核对：adb 覆盖安装到 OnePlus，`dumpsys package` 显示 versionName 1.3.2/versionCode 15；设置页正确显示 `ColorOS「多应用同时输出音频」已开启` 校验文案（系统 `multi_sounds_play` 已还原为原值 1）。
 - 发布：release commit `31e8d80`；tag `v1.3.2`（annotated，peel→`31e8d80`）已 push；`gh release create v1.3.2 -R amns56780/bili-music` → https://github.com/amns56780/bili-music/releases/tag/v1.3.2 ，资产 `bilimusic-1.3.2.apk` digest `sha256:3e9b56e372f3a4e13a89e7618fe04d553722dd2ac63b55a3601cc7bcaaa5b7ac`、18,432,647 B，`gh release list` 显示 **Latest**；v1.3.1 保留为旧版。C++ v1.1.9 仍未发布（最新 C++ 仍 v1.1.8）。
+
+---
+
+## 14. C++ v1.1.9 GitHub Release（2026-12-20）
+
+- 用户要求「1.1.9也发布吧」。只发布 C++ 桌面版；Android v1.3.2 已在此前发布，不受影响。
+- 沿用 2026-12-18 构建并安装的 1.1.9 产物，本轮未重新构建/未跑自动测试：`bilimusic-cpp-setup.exe` 33,754,859 B sha256 `C40EC94313985D68A04546D17278243422EA2CD8E294B5837FA90EDDCB58D5C8`；`bilimusic-cpp-portable-win64.zip` 63,703,221 B sha256 `FDA4894EA319A51E8AA1CAE8040AE7F1401B2BF42DC9AE60EA0CEFFBBAFEE191`（zip 内 exe FileVersion 1.1.9.0）。
+- Release notes：`F:\BiliMusic\tools\release-notes-v1.1.9.md`（拖动目标提示、歌单内搜索、拖动浮卡/UP 主表头坐标修复、Windows 中文输入法候选框跟随搜索框）。
+- 发布：C++ main `8f1b2df` 已 push；annotated tag `v1.1.9`（peel→`8f1b2df`）已 push；`gh release create v1.1.9 -R amns56780/bili-music-cpp` → https://github.com/amns56780/bili-music-cpp/releases/tag/v1.1.9 。资产为 `bilimusic-cpp-setup.exe`（digest `sha256:c40ec94313985d68a04546d17278243422ea2cd8e294b5837fa90eddcb58d5c8`）和 `bilimusic-cpp-portable-win64.zip`（digest `sha256:fda4894ea319a51e8aa1cae8040ae7f1401b2bf42dc9ae60ea0ceffbbafee191`），与本地一致；`gh release list` 显示 **Latest**，v1.1.8 等旧 Release 保留。
