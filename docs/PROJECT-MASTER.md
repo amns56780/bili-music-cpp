@@ -58,7 +58,7 @@
   - `src/main.cpp`：主循环（glfwPollEvents → app.tick() → app.draw() → ImGui render → glViewport → swap）；窗口最小 1100×640（glfwSetWindowSizeLimits）
   - `CMakeLists.txt` 的 `project(bilimusic_cpp VERSION x.y.z)` 是**版本唯一来源**
 - 构建：`cd F:/BiliMusic/cpp; powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build.ps1` → `build/bilimusic.exe`
-- 打包：`scripts/package.ps1` → `build/dist/bilimusic-cpp-setup.exe` + `bilimusic-cpp-portable-win64.zip`（自检 + 冒烟）
+- 打包：`scripts/package.ps1` → `build/dist/bilimusic-cpp-setup.exe` + `bilimusic-cpp-portable-win64.zip`（打包自检；按 §5.10 默认跳过冒烟/自动测试）
 - 安装：`build/dist/bilimusic-cpp-setup.exe /S "/D=D:/bilimusic"`；或停进程 `bilimusic` → 备份旧 exe 为 `bilimusic.exe.bak-YYYYMMDD-HHMM` → Copy-Item 新 exe → 启动
 - 日志：`C:/Users/amns2333/.bilimusic/cpp-app.log`
 
@@ -79,7 +79,7 @@
 - **2026-12-12 的教训**：`gh release create vX` 如果 main 还没推到远端，它会拿**远端旧 HEAD** 建 tag（v1.1.7 第一次就指到了 486029e）。正确顺序：**先 push main、本地打好 tag、push tag，再 gh release**；建完用 `git ls-remote origin refs/tags/vX` 或 `git rev-parse vX^{commit}` 核对。若错了：`gh release delete vX -R … --yes --cleanup-tag` → 在正确 commit 上 `git tag -f -a vX` → push tag → 再建 release。
 - **网络/代理**：GitHub 要走代理；系统代理会变（2026-12-12 从 `127.0.0.1:65532` 变为 `127.0.0.1:65533`）。`cpp` 仓库 local git config 里还写着旧端口 65532 → push 会失败；用 `git -c http.proxy=http://127.0.0.1:65533 push …`（端口按当时实际）。查当前代理：`reg query "HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings" /v ProxyServer`。`gh` 走系统代理一般直接可用；直连连 GitHub 不稳。
 - **不要主动发版**：用户说「攒一攒」「先不发」就只提交/安装，不问不发；发版要么用户说，要么先问。
-- 发布前先跑 `package.ps1` 的冒烟自检，看输出 `[ok] exe/installer version`。
+- 打包后看输出 `[ok] exe/installer version`；按 §5.10，默认不跑冒烟/自动测试（需要打包时用 `package.ps1 -SkipRuntime`）。
 
 ## 5. 硬约定（来自用户，优先遵守）
 
@@ -92,8 +92,13 @@
 7. 发版要 bump 版本（用户会看 DisplayVersion / 版本号）。
 8. 改 `D:/bilimusic` 的 exe 之前先备份；停进程再拷。
 9. 验证要用证据（截图 / 日志 / 哈希）；没实测就明说没实测。
+10. **默认不主动跑自动测试（2026-12-20 用户明确）**：改完不要主动运行单元测试、仪器测试、冒烟、UI 自动化等测试套件；只做必要编译/构建（如 `build.ps1`、`gradlew assembleRelease`、`package.ps1 -SkipRuntime`）把安装包交给用户。用户自己启动软件实测，发现问题反馈后再排查；只有用户明确要求时才跑自动测试。aapt/版本号/哈希等产物核对属于交付检查，照常做。
+
+> 用户 2026-12-20：「可以，你这次没跑乱七八糟的测试干得很好，以后继续这样，并把这个写进开发长期文档里。」
 
 ## 6. 测试方法论与坑
+
+> 2026-12-20 起按 §5 第 10 条：默认不主动跑本章的自动化测试；以下内容仅在用户明确要求跑自动化时参考。
 
 - 桌面 UI 自动化（`F:/BiliMusic/tools/*.ps1`）：窗口矩形用 GetWindowRect，截图 CopyFromScreen，点击用 mouse_event；坐标是窗口相对。
 - **桌面是用户在实时使用的共享桌面**：聊天窗/浏览器会盖住播放器，点击会落到别的窗口。先 `WindowFromPoint` 确认，或把播放器 SetWindowPos 到屏幕右侧空白区（屏幕 2560×1440）。
