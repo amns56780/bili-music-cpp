@@ -1,6 +1,6 @@
 # BiliMusic · 项目总纲（长期文档）
 
-> 最后更新：2026-12-18 ｜ 当前版本：**C++ 桌面版 v1.1.9** · **安卓版 v1.3.1**（C++1.1.9 本地已装未发；GitHub 最新 release：C++ v1.1.8 / Android v1.3.1）
+> 最后更新：2026-12-20 ｜ 当前版本：**C++ 桌面版 v1.1.9** · **安卓版 v1.3.1**（C++1.1.9 本地已装未发；GitHub 最新 release：C++ v1.1.8 / Android v1.3.1）
 > 本文是**长期文档**：项目结构、约定、发布流程、历史、待办。新 agent 先读 `AGENTS.md`，再读本文。
 > 细节补充：`cpp/docs/HANDOVER-AI.md`（C++，约 26KB，含根因/证据）、`source/HANDOVER.md`（安卓旧稿 2026-11-05，只作参考）。
 > 本文在 `F:/BiliMusic/docs/PROJECT-MASTER.md`，仓库里有同步副本 `cpp/docs/PROJECT-MASTER.md` 与 `source/docs/PROJECT-MASTER.md`。改一处要同步。
@@ -297,3 +297,30 @@
 - APK 18,432,647 B，aapt `versionName='1.3.1' versionCode='14'`，sha256 `A65F0EC63C0F7DEF08DA59CAFD83136562D308C7F3E1053CF7486EE13975A19F`；已复制 `tools/bilimusic-1.3.1.apk`（同哈希），notes `tools/release-notes-v1.3.1.md`。
 - tag `v1.3.1` → `4b455eb`（= 当时 source main），已 push；`gh release create v1.3.1` → https://github.com/amns56780/bili-music/releases/tag/v1.3.1 ；资产 `bilimusic-1.3.1.apk` 18,432,647 B digest `sha256:a65f0ec63c0f7def08da59cafd83136562d308c7f3e1053cf7486ee13975a19f` == 本地；release list 显示 **Latest**。tag v1.3.0 未动。
 - C++ v1.1.9 仍未发布（最新 tag 仍 v1.1.8）。Android 1.3.1 未做真机验收。
+
+---
+
+## 13. 2026-12-20 Android：蓝牙断连 / 麦克风占用自动暂停
+
+用户反馈：BM 安卓端前台服务后台播放时，蓝牙设备断开后音乐不会自动暂停；麦克风被占用时也不会停止，甚至影响麦克风。要求从 `F:\BiliMusic-archive\xuexi\NeteaseCloudMusic_Music_official_9.6.45.261215222410_3264.apk` 学习并复刻。
+
+### 13.1 网易云 APK 的对照证据（versionName 9.6.45 / versionCode 9006045）
+
+- Manifest 声明 `MODIFY_AUDIO_SETTINGS`、`BLUETOOTH_CONNECT`、`RECORD_AUDIO`。
+- **蓝牙/耳机断连**（classes17）：`Ldl0/m$a.onReceive` 接收 `android.media.AUDIO_BECOMING_NOISY`，`Handler.post` 到 `Ldl0/l`，最终 `Ldl0/m$a.b(String)`：`isPlaying()` 为真时打日志 `PausedByAudioBecomingNoisy`，调用 `onAudioBecomingNosiy()` 与 `IPlayService.onAudioPause(false)`。classes12 的 `EnginePlaybackBase$e` 对同一广播也是 `onAudioBecomingNosiy` + `onAudioPause(false)`。
+- **麦克风占用**（classes18）：`Lom0/o$a` 继承 `AudioManager$AudioRecordingCallback`；`om0.o.u()` 用 `AudioManager.registerAudioRecordingCallback(cb, Handler(Looper...))` 注册（`om0.o.z()` 反注册）；`onRecordingConfigChanged(List)` → `om0.o.k(o, list.size())` 把活跃录音配置数量存进字段 `h`。`om0.o.q()` 在 `h>0` 时走 `Handler` 计时器循环等待，日志 `SniffingFocusHelper/tryToGetAudioFocus/succeed?loopTimes=`；等录音结束/焦点条件 OK，`om0.o.y()` 调 `IPlayService.playOrResume()`。另有 `onAudioFocusChangeBeforePlaybackChange`。
+- 结论：网易云在系统 `AUDIO_BECOMING_NOISY` 广播后暂停，并用 `AudioRecordingCallback` 观察录音活跃状态、麦克风释放后才尝试恢复；不是靠常驻录音。
+
+### 13.2 BM 改动
+
+- `PlaybackService.kt`：`ExoPlayer.Builder(...).setHandleAudioBecomingNoisy(true)`（从 false 改 true）。Media3 内部 `AudioBecomingNoisyManager` 监听同一个 `ACTION_AUDIO_BECOMING_NOISY` 广播并 pause；蓝牙/有线耳机断开都走这条。独立于「与其他 App 同时播放」/handleAudioFocus 设置。
+- `PlaybackService.kt`：新增 `AudioManager.AudioRecordingCallback`（`getSystemService(AudioManager::class.java)` + `registerAudioRecordingCallback(callback, Handler(Looper.getMainLooper()))`，`onDestroy` 反注册）。`onRecordingConfigChanged(configs)` 的 configs 非空（等价网易云的 h>0）→ 若 `player.playWhenReady` 则记住「原本在播」并 `player.pause()`；为空 → 若占用前在播（且用户没主动暂停）则 `player.play()`。录音占用期间用户再点播放（通知栏/锁屏/耳机键）也会被 `Player.Listener.onPlayWhenReadyChanged` 按回暂停。`ignoringRecordingPause` 在监听回调用消费，不假设回调同步/异步。
+- **不是常驻录音**：不申请 `RECORD_AUDIO`，不改 Manifest 权限；`registerAudioRecordingCallback` 是观察系统活跃录音配置（API24+，minSdk26），没有创建 AudioRecord。`javap -v` 的 Android 35 SDK stub 未标 `@RequiresPermission`；注册用 runCatching，个别 ROM SecurityException 只写日志不崩溃。
+- UI 文案：设置页「与其他 App 同时播放」副标题、已知限制（删掉旧的『拔耳机不会自动暂停』声明）、README、CONTRIBUTING 都改为新行为。音频焦点默认行为不变——默认仍不申请焦点，只有断连/麦克风占用这两条强制保护。
+
+### 13.3 验证与产物
+
+- 只跑 `gradlew :app:assembleRelease`（按用户要求不跑单测/冒烟）；BUILD SUCCESSFUL in 48s（Kotlin 编译仅原有 warning）。
+- 新 APK：`F:\BiliMusic\tools\bilimusic-1.3.1-audio-guard.apk`，18,432,647 B，sha256 `D95954C520E713821A249659BFB2762E60BFFB58E4608A0CBABF408ECC6EB817`；aapt versionName `1.3.1` / versionCode `14`（版本号未变，未发 GitHub）。
+- 现有 GitHub v1.3.1 release 资产仍是上一版（sha A65F0EC6…），**未覆盖**；`F:\BiliMusic\tools\bilimusic-1.3.1.apk` 也还是旧版。测试请装新 `audio-guard.apk`。
+- **未真机验证**：蓝牙断连/麦克风占用需要在手机上实测；用户按之前约定自己启动测试，有问题反馈。
