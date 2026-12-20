@@ -1,6 +1,6 @@
 # BiliMusic · 项目总纲（长期文档）
 
-> 最后更新：2026-12-20 ｜ 当前版本：**C++ 桌面版 v1.1.9** · **安卓版 v1.3.1**（C++1.1.9 本地已装未发；GitHub 最新 release：C++ v1.1.8 / Android v1.3.1）
+> 最后更新：2026-12-20 ｜ 当前版本：**C++ 桌面版 v1.1.9** · **安卓版 v1.3.2**（C++1.1.9 本地已装未发；GitHub 最新 release：C++ v1.1.8 / Android v1.3.2）
 > 本文是**长期文档**：项目结构、约定、发布流程、历史、待办。新 agent 先读 `AGENTS.md`，再读本文。
 > 细节补充：`cpp/docs/HANDOVER-AI.md`（C++，约 26KB，含根因/证据）、`source/HANDOVER.md`（安卓旧稿 2026-11-05，只作参考）。
 > 本文在 `F:/BiliMusic/docs/PROJECT-MASTER.md`，仓库里有同步副本 `cpp/docs/PROJECT-MASTER.md` 与 `source/docs/PROJECT-MASTER.md`。改一处要同步。
@@ -348,3 +348,11 @@
 - 网易云对照：本机 `dumpsys audio` 历史里网易云的请求是 `USAGE_MEDIA/CONTENT_TYPE_UNKNOWN req=1`，按上面的 ColorOS 规则同样会被忽略；其 `AudioPlaybackCallback` 位于 `com.netease.lava.audio.LavaAudioDeviceManager$4`，`onPlaybackConfigChanged` 只把配置写日志、不暂停播放。它 APK 里确有「允许同时播放」设置（`AudioPlayConfigHelper$AudioFocusDialogConfig`：“音频播放中断，您可开启「允许同时播放」保持音频播放”）。结论：音频焦点是协作信号，不是独占锁；“持有焦点”和“允许同时播放”不矛盾（按策略决定是否响应 loss）。BM 也是这个模型；这次是 ColorOS 系统总开关在**所有 App 之上**吞掉了焦点丢失，不是 BM 少了网易云的能力。
 - BM 改动（不改焦点主逻辑）：设置页 `SystemMultiAudioWarning` —— 仅当「与其他 App 同时播放」为关且 `Settings.System multi_sounds_play == 1` 时，在该卡片下显示“系统「多应用同时输出音频」已开启 / 它会拦截音频焦点丢失，使本开关无法让其他 App 暂停 …” +「去设置」按钮（`Settings.ACTION_SOUND_SETTINGS`）；`ON_RESUME` 重新检查。同步更新「已知限制」和 README。用户把系统总开关关掉后，本 App 的焦点开关就恢复正常（上述临时设 0 已实测）。
 - 验证：`gradlew :app:assembleRelease` BUILD SUCCESSFUL in 46s（没跑自动测试）。`F:\BiliMusic\tools\bilimusic-1.3.1-audio-guard-v3.apk`，18,432,647 B，sha256 `772DFA22CF2B1CA8AE9292C98FB4D0C0026DCB95576D2B266C118BBBE6D2B2E4`，aapt `1.3.1/14`。adb 覆盖安装到 OnePlus 后实机确认：设置页出现警告文字与「去设置」；点击可打开 `SoundSettingsActivity`；`multi_sounds_play=0` 时警告消失、改回 1 重现（最终值 1）。GitHub v1.3.1 附件与旧 v1/v2 包未覆盖。
+
+### 13.6 Android v1.3.2 GitHub Release（2026-12-20 晚）
+
+- 用户要求把这一批安卓修复正式作为 **1.3.2** 发布，并申明并非只适配 ColorOS。
+- `app/build.gradle.kts`：`versionName 1.3.2` / `versionCode 15`。设置页的 ColorOS 警告标题改为「ColorOS『多应用同时输出音频』已开启」，文案明确其他品牌机型不受这条提示影响；「已知限制」与 README 新增「兼容范围（不限于 ColorOS）」：蓝牙/耳机断连、麦克风占用/先静音、音频焦点开关使用 Android 标准 API，适用于 Android 7.0+ 各品牌；只有识别系统多应用同时输出音频的检测提示是 ColorOS 专属（读取 Settings.System `multi_sounds_play`），其他系统无提示也不影响功能；其他厂商若有同类系统总开关，也可能覆盖音频焦点。
+- 构建：只 `gradlew :app:assembleRelease`（不跑自动测试），BUILD SUCCESSFUL in 1m 4s；aapt `versionName=1.3.2 / versionCode=15`；APK 18,432,647 B，sha256 `3E9B56E372F3A4E13A89E7618FE04D553722DD2AC63B55A3601CC7BCAAA5B7AC`；`tools/bilimusic-1.3.2.apk` 同哈希；release notes `tools/release-notes-v1.3.2.md`。
+- 实机核对：adb 覆盖安装到 OnePlus，`dumpsys package` 显示 versionName 1.3.2/versionCode 15；设置页正确显示 `ColorOS「多应用同时输出音频」已开启` 校验文案（系统 `multi_sounds_play` 已还原为原值 1）。
+- 发布：release commit `31e8d80`；tag `v1.3.2`（annotated，peel→`31e8d80`）已 push；`gh release create v1.3.2 -R amns56780/bili-music` → https://github.com/amns56780/bili-music/releases/tag/v1.3.2 ，资产 `bilimusic-1.3.2.apk` digest `sha256:3e9b56e372f3a4e13a89e7618fe04d553722dd2ac63b55a3601cc7bcaaa5b7ac`、18,432,647 B，`gh release list` 显示 **Latest**；v1.3.1 保留为旧版。C++ v1.1.9 仍未发布（最新 C++ 仍 v1.1.8）。
