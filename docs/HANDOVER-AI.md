@@ -1,6 +1,6 @@
 # bilimusic · C++ 桌面版 —— AI 交接文档
 
-> 生成时间：2026-11-08 ｜ 当前版本：**v1.1.9**
+> 生成时间：2026-11-08 ｜ 当前版本：**v1.2.0**
 > 交接范围：F:/BiliMusic 下的 cpp/（主用，本机日常播放器）与 source/（Kotlin/Compose 桌面 + Android，参考实现）
 > **长期总纲（项目结构 / 约定 / 发布流程 / 历史 / 待办）：`docs/PROJECT-MASTER.md`；新 agent 入口：`AGENTS.md`**
 > 姊妹文档：source/HANDOVER.md（Kotlin/Android 旧稿 2026-11-05，部分已过时，以 PROJECT-MASTER 为准）
@@ -426,3 +426,11 @@ sourceType 语义：FAV（收藏夹）/ TOVIEW（稍后再看）/ UPLOAD（UP主
 - 根因（第三方库默认）：`third_party/imgui/imgui.cpp:1311-1313` 在非 MSVC 且未定义 `IMGUI_ENABLE_WIN32_DEFAULT_IME_FUNCTIONS` 时，自动定义 `IMGUI_DISABLE_WIN32_DEFAULT_IME_FUNCTIONS`。`imconfig.h:42` 说明：MinGW 要显式启用宏并 `-limm32`。CMake 原来两样都没做 → `Platform_SetImeDataFn_DefaultImpl` 为空，候选窗不跟随 `InputPos`。
 - 修：`CMakeLists.txt` WIN32 分支 `target_link_libraries(imgui PUBLIC opengl32 imm32)` + `target_compile_definitions(imgui PRIVATE IMGUI_ENABLE_WIN32_DEFAULT_IME_FUNCTIONS)`。`imgui_impl_glfw` 已设 `PlatformHandleRaw=HWND`，默认回调随后会 `ImmSetCompositionWindow` / `ImmSetCandidateWindow`。
 - 验证：`build/CMakeFiles/imgui.dir/flags.make` 的 CXX_DEFINES 含宏、`build/CMakeFiles/bilimusic.dir/linkLibs.rsp` 含 `-limm32`；build.ps1 成功；`package.ps1 -SkipBuild -SkipRuntime` → setup 1.1.9 sha C40E…；NSIS 安装 exit 0，DisplayVersion 1.1.9、filever 1.1.9.0、sha 720D45F3… == build，log 19:48:20 `bilimusic v1.1.9 启动`。按用户要求未跑单测/冒烟，IME 定位由用户实机确认。
+
+---
+
+## 15. 2026-12-26 C++ v1.2.0：卸载段防误删加固
+
+- 背景：HiBit Uninstaller 4.0.10 的「剩余项清理」按名字误删了旧开发目录、Documents 旧备份、`.bilimusic` 等 20,819 项（细节见 `docs/HANDOVER-2026-12-26.md` §6）。
+- 改动仅 `scripts/packaging/bilimusic.nsi` 的卸载段：任务栏 `bilimusic.lnk` 精确删除；删数据的询问默认改「否（保留）」（`MB_DEFBUTTON2`）；卸载确认页加防 HiBit 提醒；写临时 bat 前先清 `$TEMP\bilimusic-uninstall.bat`。未碰 MuiCache / AppListBackup / CloudStore / FeatureUsage 等共享项。
+- 未改播放器代码；版本 1.1.9 → 1.2.0（逢十进一）。`build/bilimusic.exe` 1.2.0.0；setup 33,752,298 B sha256 `15E20513…AF51`；portable 63,703,219 B sha256 `2C8B8A6D…67FE`。

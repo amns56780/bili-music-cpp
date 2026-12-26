@@ -77,6 +77,7 @@ UninstallIcon "${ICON}"
 !define MUI_FINISHPAGE_LINK_LOCATION "${APPURL}"
 !define MUI_FINISHPAGE_NOREBOOTSUPPORT
 !define MUI_UNFINISHPAGE_NOAUTOCLOSE
+!define MUI_UNCONFIRMPAGE_TEXT_TOP "卸载 bilimusic 会删除程序、快捷方式与卸载项。$\r$\n$\r$\n歌单与登录信息（$PROFILE\.bilimusic）默认保留，下一步会询问。$\r$\n$\r$\n请不要用 HiBit 等第三方工具清理本程序的「剩余项」：它会按名字误删旧开发目录、旧备份与用户数据。"
 
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
@@ -123,17 +124,21 @@ Section "Uninstall"
   Delete "$DESKTOP\bilimusic.lnk"
   Delete "$SMPROGRAMS\bilimusic\bilimusic.lnk"
   Delete "$SMPROGRAMS\bilimusic\卸载 bilimusic.lnk"
+  ; 只删 bilimusic 自己的快捷方式（含用户固定到任务栏的同名 lnk；HiBit 曾把它算残留）
+  Delete "$APPDATA\Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar\bilimusic.lnk"
   RMDir "$SMPROGRAMS\bilimusic"
 
   DeleteRegKey HKCU "${REGKEY}"
 
   IfSilent skipDataPrompt
-  MessageBox MB_YESNO|MB_ICONQUESTION "是否同时删除歌单与登录信息（%USERPROFILE%\.bilimusic）？$\r$\n$\r$\n选择「否」会保留歌单数据，以后重装还能继续用。" IDNO +2
+  MessageBox MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2 "是否同时删除歌单与登录信息（%USERPROFILE%\.bilimusic）？$\r$\n$\r$\n默认选「否」：保留歌单数据，以后重装还能继续用。" IDNO +2
   RMDir /r "$PROFILE\.bilimusic"
   skipDataPrompt:
 
   RMDir /r "$INSTDIR"
   ; 卸载器自身在运行时无法删除自己：写一个临时 bat，等本进程退出后删掉整个目录
+  ; 清掉上次可能残留的卸载脚本（只删本程序固定文件名的临时文件）
+  Delete "$TEMP\bilimusic-uninstall.bat"
   FileOpen $9 "$TEMP\bilimusic-uninstall.bat" w
   FileWrite $9 "@echo off$\r$\n"
   FileWrite $9 "ping -n 3 127.0.0.1 >nul$\r$\n"

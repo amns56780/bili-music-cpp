@@ -1,7 +1,7 @@
 # BiliMusic · 项目总纲（长期文档）
 
-> 最后更新：2026-12-26 ｜ 当前版本：**C++ 桌面版 v1.1.9** · **安卓版 v1.3.2**（GitHub 最新 release：C++ v1.1.9 / Android v1.3.2）
-> **最新交接（先读）**：`docs/HANDOVER-2026-12-26.md`（当前状态 / 待办 / 20,819 项卸载残留待查）。
+> 最后更新：2026-12-26 ｜ 当前版本：**C++ 桌面版 v1.2.0** · **安卓版 v1.3.3**（GitHub 最新 release：C++ v1.2.0 / Android v1.3.3）
+> **最新交接（先读）**：`docs/HANDOVER-2026-12-26.md`（当前状态 / 待办 / 20,819 已查清与 .bilimusic 恢复）。
 > 本文是**长期文档**：项目结构、约定、发布流程、历史、待办。新 agent 先读 `AGENTS.md`，再读本文。
 > 细节补充：`cpp/docs/HANDOVER-AI.md`（C++，约 26KB，含根因/证据）、`source/HANDOVER.md`（安卓旧稿 2026-11-05，只作参考）。2026-12-26 当前快照另见 `HANDOVER-2026-12-26.md`。
 > 本文在 `F:/BiliMusic/docs/PROJECT-MASTER.md`，仓库里有同步副本 `cpp/docs/PROJECT-MASTER.md` 与 `source/docs/PROJECT-MASTER.md`。改一处要同步。
@@ -12,7 +12,7 @@
 
 - BiliMusic = B 站音频播放器。用户日常用的是 **C++ 桌面版**（`F:/BiliMusic/cpp`）；手机用 **安卓版**（`F:/BiliMusic/source/app`）。
 - `source/` 里还有旧的 Kotlin Compose 桌面版（`source/desktop`，packageVersion 1.2.1）——历史参考实现，**不是**主力桌面端。
-- 用户数据在 `C:/Users/amns2333/.bilimusic`（**真实数据，别乱删**；与 Java 版共用）。已安装的桌面版通常在 `D:/bilimusic`（**2026-12-26 用户刚卸载测试安装器，以现场/用户反馈为准**）。
+- 用户数据在 `C:/Users/amns2333/.bilimusic`（**真实数据，别乱删**；与 Java 版共用）。已安装的桌面版通常在 `D:/bilimusic`（**2026-12-26 11:32 重装 v1.1.9；v1.2.0 已于 2026-12-26 发布（未自动安装）**；`.bilimusic` 于 11:56 从 HiBit 备份恢复，见交接 §6）。
 - 根目录 `F:/BiliMusic` **不是 git 仓库**；两个git仓库是 `cpp/`（bili-music-cpp）和 `source/`（bili-music）。
 
 ## 1. 路径与仓库
@@ -34,7 +34,7 @@
 
 > 2026-12-20 更新：C++ v1.1.9 已发布（见 §14）；Android v1.3.2 已发布（见 §13.6）。
 >
-> **2026-12-26 更新**：用户刚卸载 `D:/bilimusic` 测试安装程序（结果待反馈），详见 `HANDOVER-2026-12-26.md`；HiBit Uninstaller 报 20,819 项卸载残留待查（§8 第 9 条 / 交接 §6）。
+> **2026-12-26 更新**：安装器测试成功（11:32 重装 v1.1.9 到 `D:/bilimusic`）。HiBit 20,819 项已查清并恢复（§8 第 9 条 / 交接 §6）：它是 HiBit 按名字匹配的清理条目数，误删了旧开发目录、Documents 旧备份和 `.bilimusic`；`.bilimusic` 已从 HiBit 1.6 GB 备份恢复（68/68 SHA256 一致、7 歌单 / 260 首）。**不要再用 HiBit 清 BiliMusic 的剩余项**。
 
 ### C++ 桌面版 v1.1.9（2026-12-20）
 - Release：https://github.com/amns56780/bili-music-cpp/releases/tag/v1.1.9
@@ -46,6 +46,11 @@
 - Release：https://github.com/amns56780/bili-music/releases/tag/v1.3.2
 - `bilimusic-1.3.2.apk` 18,432,647 B · sha256 `3E9B56E372F3A4E13A89E7618FE04D553722DD2AC63B55A3601CC7BCAAA5B7AC`（versionCode 15 / versionName 1.3.2）
 - tag 指向 `31e8d80`（发布 commit；main 后续为 docs commit）
+
+### 2026-12-26 发布 · Android v1.3.3 / C++ v1.2.0
+
+- Android v1.3.3（versionCode 16）：上一首始终切上一首（见 §15）。
+- C++ v1.2.0：NSIS 卸载防误删加固 + 交接文档（见 §16）。
 
 ## 3. 架构速览
 
@@ -116,6 +121,7 @@
 ## 7. 变更编年史（近期）
 
 ### C++ 桌面版
+- v1.2.0（2026-12-26）：NSIS 卸载防误删加固 + 交接文档；HiBit 20,819 已查清与 .bilimusic 恢复（§16）。
 - v1.1.5（2026-11-12）：沉浸播放页 / 拖动排序 / 框选多选。
 - **v1.1.6（2026-11-27，commit 486029e）**：
   - 沉浸音量条：悬停展开动画、hover 桥、延迟收起；滚轮只在音量区生效（fb54a88）
@@ -129,6 +135,7 @@
 - 更早：v1.1.4 换曲瞬间音量变大；v1.1.3 撤销；v1.1.2 扫描本地音乐写错歌单；v1.1.1 输出设备切换；v1.1.0。
 
 ### 安卓版
+- v1.3.3（2026-12-26）：上一首始终切上一首（去掉 3 秒回开头阈值，见 §15）。
 - v1.2.2 随机播放起点 / 下载前确认；v1.2.3 拖动排序 / 框选 / 合集时长；v1.2.4 合集文字竖排；v1.2.5 单曲拖动误触/无反馈/不可撤销；v1.2.6 单曲拖动跟手预览、松手落位。
 - **v1.2.7（2026-12-12，commit 72f77ae）**：歌单列表拖动「鬼畜闪动」→ 拖动时只跟手（卡片 zIndex 置顶 + 1.04 缩放），**松手按落点一次性移动**（不再每帧 reorder 并清零位移导致两张卡片互踢）。
 - **v1.3.0（2026-12-17，commit 91672d0）**：安卓端交互改进 — 56dp 距离平方变速边界滚动、预览排序 + 空槽 / animateItem、按 id 撤销、菜单上移下移 + TalkBack、成功 Snackbar 清理；另含返回键退多选、0 选中性、重复添加内联、选中底色、下载无障碍等。
@@ -143,7 +150,8 @@
 6. 根目录 `README.md` 已于 2026-12-16 重写（此前是 11-08 的旧版）。
 7. `cpp/docs/HANDOVER-AI.md` 是 C++ 详细交接（含多会话音量等根因）；`cpp/docs/ROADMAP.md` 是早期规划。
 8. **v1.1.8 / v1.3.0 的交互改进还没做人工验收**：Android 无真机（构建+29 单测+aapt），桌面只过了构建/打包自检/启动冒烟/单测；手感与 TalkBack 仍需用户确认。详见 §11.6。
-9. **卸载残留待查（2026-12-26）**：用户卸载后 HiBit Uninstaller 显示 20,819 项剩余（截图见交接）；实测 `MuiCache` 只有 776 值（44 个含 bilimusic），不是 20,819。**不要盲清共享键**；查证与安全优化方案见 `HANDOVER-2026-12-26.md` §6。
+9. **HiBit 20,819 项已查清并恢复（2026-12-26 下午）**：20,819 = 20,602 文件 + 156 键值 + 59 键 + 1 快捷方式 + 1 失败；HiBit 按名字匹配误删了旧 `C:/Users/amns2333/BiliMusic`（18,695）、Documents 旧备份（1,827）、`.bilimusic`（71，68 文件 + 3 目录）和 prefetch（9）。`.bilimusic` 已从 HiBit 1.6 GB 备份恢复，68/68 SHA256 一致（7 歌单 / 260 首）。**不要再用 HiBit 的「剩余项清理」**；NSIS 卸载段已加固（只清自有项）。详见 `HANDOVER-2026-12-26.md` §6。
+> **2026-12-26 下午**：已发布 Android v1.3.3（versionCode 16，上一首始终切上一首）与 C++ v1.2.0（NSIS 卸载加固）；两者均为各自 GitHub Latest，详见 §15 / §16。
 
 ## 9. 新 agent 30 分钟上手清单
 
@@ -164,7 +172,9 @@
 | 本文 §12 | 2026-12-18 后续：拖动目标位置提示、歌单内搜索、Android v1.3.1 发布 |
 | 本文 §13 | 2026-12-20：Android 蓝牙/麦克风自动暂停、ColorOS 多应用同播覆盖排查、Android v1.3.2 发布 |
 | 本文 §14 | 2026-12-20：C++ v1.1.9 GitHub Release |
-| `HANDOVER-2026-12-26.md` | 2026-12-26 当前交接（先读；含 20,819 项卸载残留待查） |
+| 本文 §15 | 2026-12-26：Android v1.3.3（上一首始终切上一首） |
+| 本文 §16 | 2026-12-26：C++ v1.2.0 GitHub Release（NSIS 卸载加固） |
+| `HANDOVER-2026-12-26.md` | 2026-12-26 当前交接（先读；含 20,819 已查清与 .bilimusic 恢复） |
 | `cpp/docs/HANDOVER-AI.md` | C++ 细节（架构 / 接口 / 根因记录） |
 | `cpp/docs/ROADMAP.md` | 早期功能规划 |
 | `source/HANDOVER.md` | 安卓旧交接（2026-11-05，过期） |
@@ -372,3 +382,13 @@
 - 沿用 2026-12-18 构建并安装的 1.1.9 产物，本轮未重新构建/未跑自动测试：`bilimusic-cpp-setup.exe` 33,754,859 B sha256 `C40EC94313985D68A04546D17278243422EA2CD8E294B5837FA90EDDCB58D5C8`；`bilimusic-cpp-portable-win64.zip` 63,703,221 B sha256 `FDA4894EA319A51E8AA1CAE8040AE7F1401B2BF42DC9AE60EA0CEFFBBAFEE191`（zip 内 exe FileVersion 1.1.9.0）。
 - Release notes：`F:\BiliMusic\tools\release-notes-v1.1.9.md`（拖动目标提示、歌单内搜索、拖动浮卡/UP 主表头坐标修复、Windows 中文输入法候选框跟随搜索框）。
 - 发布：C++ main `8f1b2df` 已 push；annotated tag `v1.1.9`（peel→`8f1b2df`）已 push；`gh release create v1.1.9 -R amns56780/bili-music-cpp` → https://github.com/amns56780/bili-music-cpp/releases/tag/v1.1.9 。资产为 `bilimusic-cpp-setup.exe`（digest `sha256:c40ec94313985d68a04546d17278243422ea2cd8e294b5837fa90eddcb58d5c8`）和 `bilimusic-cpp-portable-win64.zip`（digest `sha256:fda4894ea319a51e8aa1cae8040ae7f1401b2bf42dc9ae60ea0ceffbbafee191`），与本地一致；`gh release list` 显示 **Latest**，v1.1.8 等旧 Release 保留。
+
+---
+
+## 15. 2026-12-26 Android v1.3.3：上一首始终切上一首
+
+__RELEASE15__
+
+## 16. 2026-12-26 C++ v1.2.0 GitHub Release（NSIS 卸载防误删加固）
+
+__RELEASE16__
