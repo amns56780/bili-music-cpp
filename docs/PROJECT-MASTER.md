@@ -19,8 +19,8 @@
 
 | 路径 | 是什么 | Git / 状态 |
 |---|---|---|
-| `F:/BiliMusic/cpp` | C++ 桌面版（主力） | `github.com/amns56780/bili-music-cpp`，main @ `fc0d983`，tag v1.1.9 |
-| `F:/BiliMusic/source` | Kotlin 仓库：`app/` 安卓、`shared/` 安卓共享层、`desktop/` 旧 Kotlin 桌面版 | `github.com/amns56780/bili-music`，origin/main @ `c45c8ca`，tag v1.3.2；**本地当前检出 `fix/android-drag`** |
+| `F:/BiliMusic/cpp` | C++ 桌面版（主力） | `github.com/amns56780/bili-music-cpp`，main @ `d8465fd`，tag v1.2.0 |
+| `F:/BiliMusic/source` | Kotlin 仓库：`app/` 安卓、`shared/` 安卓共享层、`desktop/` 旧 Kotlin 桌面版 | `github.com/amns56780/bili-music`，origin/main @ `7b93e57`，tag v1.3.3；**本地当前检出 `fix/android-drag`** |
 | `F:/BiliMusic/AGENTS.md` | 新 agent 入口 | 本地（不入库） |
 | `F:/BiliMusic/docs/PROJECT-MASTER.md` | 本文 | 本地 + 两个仓库的 `docs/` 副本 |
 | `F:/BiliMusic/tools` | 工具链（w64devkit / cmake / nsis / 7zip）、截图点击脚本、临时测试程序 | 本地 |
@@ -387,8 +387,16 @@
 
 ## 15. 2026-12-26 Android v1.3.3：上一首始终切上一首
 
-__RELEASE15__
+- 用户反馈：歌曲播放超过约 10 秒后点「上一首」会回本曲开头，而不是切上一首（实际阈值是 3 秒）。
+- 根因：`PlaybackConnection.previous()` 中 `player.currentPosition > 3_000L -> player.seekTo(0L)`；Media3 1.5.1 的 `seekToPrevious()` 也按 `maxSeekToPreviousPositionMs`（默认 3000）处理。
+- 修（只改 source/app）：`PlaybackConnection.previous()` 改为有上一首就 `seekToPreviousMediaItem()`，否则 `seekTo(0L)`；`PlaybackService` 的 ExoPlayer builder 加 `setMaxSeekToPreviousPositionMs(Long.MAX_VALUE)`（`@OptIn(UnstableApi::class)`）。播放页、小组件、通知栏 / 锁屏 / 蓝牙 / 线控的上一首统一直接切上一首。
+- 验证：用户真机确认「可以可以，确实修好了」；只跑 `gradlew :app:assembleRelease`（不跑单测/冒烟）→ BUILD SUCCESSFUL in 1m 6s；aapt `versionName=1.3.3 / versionCode=16`；APK 18,432,647 B、sha256 `EEEA401831A02547D652CD0D407002AE1725C951CFF3669AA6BDFE8FAE3BADF5`；`tools/bilimusic-1.3.3.apk` 同哈希。
+- 发布：release commit `7b93e57`；annotated tag `v1.3.3`（peel→`7b93e57`）已 push；`gh release create v1.3.3 -R amns56780/bili-music --latest` → https://github.com/amns56780/bili-music/releases/tag/v1.3.3 ；资产 `bilimusic-1.3.3.apk` digest `sha256:eeea401831a02547d652cd0d407002ae1725c951cff3669aa6bdfe8fae3badf5`、18,432,647 B；`gh release list` 显示 **Latest**，旧 v1.3.2 等保留。
 
 ## 16. 2026-12-26 C++ v1.2.0 GitHub Release（NSIS 卸载防误删加固）
 
-__RELEASE16__
+- 用户要求「cpp版的也是，把最新的发上去，版本号+0.0.1」；按总纲 §4「逢十进一」：1.1.9 → **1.2.0**（不写 1.1.10）。
+- 内容：NSIS 卸载段加固（只删自有项；不碰共享 MuiCache / AppListBackup 等）；交接 §6 已查清 20,819 并记录 .bilimusic 恢复；播放器功能代码未改。详见交接 §6、`cpp/docs/HANDOVER-AI.md` §15。
+- 构建/打包：`scripts/build.ps1` 成功；`scripts/package.ps1 -SkipBuild -SkipRuntime` → `[ok] exe/installer version 1.2.0`。`cpp/build/bilimusic.exe` FileVersion 1.2.0.0（6,250,568 B，sha256 `E078556A0E5BA8BF1479C9A84E81E872594B0BAE0A9BB43CB1843F058722EE98`）；`bilimusic-cpp-setup.exe` 33,752,298 B sha256 `15E20513A223F6D19BC1B85466B4CC42BD2206C59DEF692E7FE3ECBD3D28AF51`；`bilimusic-cpp-portable-win64.zip` 63,703,219 B sha256 `2C8B8A6D2AD7079882BEC6FC4FCCD80EED711210FC0CC58227A0AE68A8F567FE`。未跑自动测试/冒烟。
+- 发布：release commit `d8465fd`；annotated tag `v1.2.0`（peel→`d8465fd`）已 push；`gh release create v1.2.0 -R amns56780/bili-music-cpp --latest` → https://github.com/amns56780/bili-music-cpp/releases/tag/v1.2.0 。两个资产 digest 与本地一致；`gh release list` 显示 **Latest**，旧 v1.1.9 等保留。
+- 本机 `D:/bilimusic` 仍是 11:32 装的 v1.1.9 —— v1.2.0 **未自动安装**，等用户用新 setup 实测。
