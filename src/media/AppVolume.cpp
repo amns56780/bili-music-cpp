@@ -74,6 +74,65 @@ void safeRelease(T*& pointer) {
     }
 }
 
+
+// 枚举本进程在所有活动渲染端点上的会话（pid 相同且非 Expired）。
+template <typename F>
+void forEachSession(IMMDeviceEnumerator* enumerator, F visit) {
+    IMMDeviceCollection* collection = nullptr;
+    if (enumerator == nullptr ||
+        FAILED(enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &collection)) ||
+        collection == nullptr) return;
+    UINT deviceCount = 0;
+    collection->GetCount(&deviceCount);
+    const DWORD currentPid = GetCurrentProcessId();
+    for (UINT d = 0; d < deviceCount; ++d) {
+        IMMDevice* device = nullptr;
+        if (FAILED(collection->Item(d, &device)) || device == nullptr) continue;
+        std::string deviceId;
+        LPWSTR deviceIdW = nullptr;
+        if (SUCCEEDED(device->GetId(&deviceIdW)) && deviceIdW != nullptr) {
+            deviceId = wideToUtf8Local(deviceIdW);
+            CoTaskMemFree(deviceIdW);
+        }
+        IAudioSessionManager2* manager = nullptr;
+        if (SUCCEEDED(device->Activate(kIidAudioSessionManager2, CLSCTX_ALL, nullptr, (void**)&manager)) &&
+            manager != nullptr) {
+            IAudioSessionEnumerator* sessions = nullptr;
+            if (SUCCEEDED(manager->GetSessionEnumerator(&sessions)) && sessions != nullptr) {
+                int count = 0;
+                sessions->GetCount(&count);
+                for (int i = 0; i < count; ++i) {
+                    IAudioSessionControl* control = nullptr;
+                    if (FAILED(sessions->GetSession(i, &control)) || control == nullptr) continue;
+                    IAudioSessionControl2* control2 = nullptr;
+                    if (SUCCEEDED(control->QueryInterface(kIidAudioSessionControl2, (void**)&control2)) &&
+                        control2 != nullptr) {
+                        DWORD pid = 0;
+                        control2->GetProcessId(&pid);
+                        AudioSessionState state = AudioSessionStateExpired;
+                        control2->GetState(&state);
+                        if (pid == currentPid && state != AudioSessionStateExpired) {
+                            std::string sessionId;
+                            LPWSTR sid = nullptr;
+                            if (SUCCEEDED(control2->GetSessionIdentifier(&sid)) && sid != nullptr) {
+                                sessionId = wideToUtf8Local(sid);
+                                CoTaskMemFree(sid);
+                            }
+                            visit(deviceId, control2, state, sessionId);
+                        }
+                        control2->Release();
+                    }
+                    control->Release();
+                }
+                sessions->Release();
+            }
+            manager->Release();
+        }
+        device->Release();
+    }
+    collection->Release();
+}
+
 }  // namespace
 
 bool AppVolume::init() {
@@ -173,64 +232,16 @@ bool AppVolume::refresh() {
 }
 
 std::string AppVolume::findSessionDeviceId() {
-    if (enumerator_ == nullptr) return {};
-    IMMDeviceCollection* collection = nullptr;
-    if (FAILED(enumerator_->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &collection)) ||
-        collection == nullptr) {
-        return {};
-    }
-    UINT deviceCount = 0;
-    collection->GetCount(&deviceCount);
-    const DWORD currentPid = GetCurrentProcessId();
     std::string foundActive;
     std::string foundInactive;
-    for (UINT d = 0; d < deviceCount && foundActive.empty(); ++d) {
-        IMMDevice* device = nullptr;
-        if (FAILED(collection->Item(d, &device)) || device == nullptr) continue;
-        IAudioSessionManager2* manager = nullptr;
-        if (SUCCEEDED(device->Activate(kIidAudioSessionManager2, CLSCTX_ALL, nullptr,
-                                       (void**)&manager)) &&
-            manager != nullptr) {
-            IAudioSessionEnumerator* sessions = nullptr;
-            if (SUCCEEDED(manager->GetSessionEnumerator(&sessions)) && sessions != nullptr) {
-                int sessionCount = 0;
-                sessions->GetCount(&sessionCount);
-                for (int s = 0; s < sessionCount; ++s) {
-                    IAudioSessionControl* control = nullptr;
-                    if (FAILED(sessions->GetSession(s, &control)) || control == nullptr) continue;
-                    IAudioSessionControl2* control2 = nullptr;
-                    if (SUCCEEDED(control->QueryInterface(kIidAudioSessionControl2,
-                                                          (void**)&control2)) &&
-                        control2 != nullptr) {
-                        DWORD pid = 0;
-                        control2->GetProcessId(&pid);
-                        AudioSessionState state = AudioSessionStateExpired;
-                        control2->GetState(&state);
-                        // 过期会话会残留在旧设备上 —— 必须排除，否则会把"旧设备"误判成当前设备。
-                        // 同时优先认 Active（真正在出声）的会话，Inactive 只做兜底。
-                        if (pid == currentPid && state != AudioSessionStateExpired) {
-                            LPWSTR id = nullptr;
-                            if (SUCCEEDED(device->GetId(&id)) && id != nullptr) {
-                                const std::string deviceId = wideToUtf8Local(id);
-                                CoTaskMemFree(id);
-                                if (state == AudioSessionStateActive) {
-                                    if (foundActive.empty()) foundActive = deviceId;
-                                } else if (foundInactive.empty()) {
-                                    foundInactive = deviceId;
-                                }
-                            }
-                        }
-                        control2->Release();
-                    }
-                    control->Release();
-                }
-                sessions->Release();
-            }
-            manager->Release();
+    forEachSession(enumerator_, [&](const std::string& deviceId, IAudioSessionControl2*, AudioSessionState state,
+                                    const std::string&) {
+        if (state == AudioSessionStateActive) {
+            if (foundActive.empty()) foundActive = deviceId;
+        } else if (foundInactive.empty()) {
+            foundInactive = deviceId;
         }
-        device->Release();
-    }
-    collection->Release();
+    });
     return foundActive.empty() ? foundInactive : foundActive;
 }
 
@@ -252,66 +263,12 @@ std::string AppVolume::defaultDeviceId() {
 
 std::vector<std::string> AppVolume::collectSessionIds(const std::string& targetDeviceId) {
     std::vector<std::string> ids;
-    if (enumerator_ == nullptr) return ids;
-    IMMDeviceCollection* collection = nullptr;
-    if (FAILED(enumerator_->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &collection)) ||
-        collection == nullptr) {
-        return ids;
-    }
-    UINT deviceCount = 0;
-    collection->GetCount(&deviceCount);
-    const DWORD currentPid = GetCurrentProcessId();
-    for (UINT d = 0; d < deviceCount; ++d) {
-        IMMDevice* device = nullptr;
-        if (FAILED(collection->Item(d, &device)) || device == nullptr) continue;
-        std::string deviceId;
-        LPWSTR deviceIdW = nullptr;
-        if (SUCCEEDED(device->GetId(&deviceIdW)) && deviceIdW != nullptr) {
-            deviceId = wideToUtf8Local(deviceIdW);
-            CoTaskMemFree(deviceIdW);
+    forEachSession(enumerator_, [&](const std::string& deviceId, IAudioSessionControl2*, AudioSessionState,
+                                    const std::string& sessionId) {
+        if ((targetDeviceId.empty() || sameDeviceId(deviceId, targetDeviceId)) && !sessionId.empty()) {
+            ids.push_back(sessionId);
         }
-        if (!targetDeviceId.empty() && !sameDeviceId(deviceId, targetDeviceId)) {
-            device->Release();
-            continue;
-        }
-        IAudioSessionManager2* manager = nullptr;
-        if (SUCCEEDED(device->Activate(kIidAudioSessionManager2, CLSCTX_ALL, nullptr,
-                                       (void**)&manager)) &&
-            manager != nullptr) {
-            IAudioSessionEnumerator* sessions = nullptr;
-            if (SUCCEEDED(manager->GetSessionEnumerator(&sessions)) && sessions != nullptr) {
-                int count = 0;
-                sessions->GetCount(&count);
-                for (int i = 0; i < count; ++i) {
-                    IAudioSessionControl* control = nullptr;
-                    if (FAILED(sessions->GetSession(i, &control)) || control == nullptr) continue;
-                    IAudioSessionControl2* control2 = nullptr;
-                    if (SUCCEEDED(control->QueryInterface(kIidAudioSessionControl2,
-                                                          (void**)&control2)) &&
-                        control2 != nullptr) {
-                        DWORD pid = 0;
-                        control2->GetProcessId(&pid);
-                        AudioSessionState state = AudioSessionStateExpired;
-                        control2->GetState(&state);
-                        if (pid == currentPid && state != AudioSessionStateExpired) {
-                            LPWSTR sid = nullptr;
-                            if (SUCCEEDED(control2->GetSessionIdentifier(&sid)) && sid != nullptr) {
-                                const std::string sessionId = wideToUtf8Local(sid);
-                                if (!sessionId.empty()) ids.push_back(sessionId);
-                                CoTaskMemFree(sid);
-                            }
-                        }
-                        control2->Release();
-                    }
-                    control->Release();
-                }
-                sessions->Release();
-            }
-            manager->Release();
-        }
-        device->Release();
-    }
-    collection->Release();
+    });
     std::sort(ids.begin(), ids.end());
     return ids;
 }
@@ -348,11 +305,6 @@ bool AppVolume::ensureSession() {
     // 扫描本进程在所有活动渲染端点上的会话，按「目标设备精确匹配」优先。
     // 注意：本机实测 VLC 的会话状态不可靠（播放中也可能报 Inactive，旧设备的会话还可能残留
     // 成 Active），所以不能只按状态挑 —— 那会把音量写回旧设备，新设备音量调不动。
-    IMMDeviceCollection* collection = nullptr;
-    if (FAILED(enumerator_->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &collection)) ||
-        collection == nullptr) {
-        return false;
-    }
     struct Candidate {
         ISimpleAudioVolume* volume = nullptr;
         IAudioSessionControl2* control = nullptr;
@@ -362,74 +314,23 @@ bool AppVolume::ensureSession() {
         int state = 1;
     };
     std::vector<Candidate> candidates;
-    UINT deviceCount = 0;
-    collection->GetCount(&deviceCount);
-    const DWORD currentPid = GetCurrentProcessId();
-    for (UINT d = 0; d < deviceCount; ++d) {
-        IMMDevice* device = nullptr;
-        if (FAILED(collection->Item(d, &device)) || device == nullptr) continue;
-        std::string deviceId;
-        LPWSTR id = nullptr;
-        if (SUCCEEDED(device->GetId(&id)) && id != nullptr) {
-            deviceId = wideToUtf8Local(id);
-            CoTaskMemFree(id);
+    forEachSession(enumerator_, [&](const std::string& deviceId, IAudioSessionControl2* control,
+                                    AudioSessionState state, const std::string& sessionId) {
+        ISimpleAudioVolume* simple = nullptr;
+        if (FAILED(control->QueryInterface(kIidSimpleAudioVolume, (void**)&simple)) || simple == nullptr) return;
+        Candidate candidate;
+        candidate.volume = simple;
+        candidate.control = control;
+        candidate.control->AddRef();
+        candidate.deviceId = deviceId;
+        candidate.state = (int)state;
+        candidate.sessionId = sessionId;
+        IAudioMeterInformation* meter = nullptr;
+        if (SUCCEEDED(control->QueryInterface(kIidAudioMeterInformation, (void**)&meter)) && meter != nullptr) {
+            candidate.meter = meter;
         }
-        IAudioSessionManager2* manager = nullptr;
-        if (SUCCEEDED(device->Activate(kIidAudioSessionManager2, CLSCTX_ALL, nullptr,
-                                       (void**)&manager)) &&
-            manager != nullptr) {
-            IAudioSessionEnumerator* sessions = nullptr;
-            if (SUCCEEDED(manager->GetSessionEnumerator(&sessions)) && sessions != nullptr) {
-                int count = 0;
-                sessions->GetCount(&count);
-                for (int i = 0; i < count; ++i) {
-                    IAudioSessionControl* control = nullptr;
-                    if (FAILED(sessions->GetSession(i, &control)) || control == nullptr) continue;
-                    IAudioSessionControl2* control2 = nullptr;
-                    if (SUCCEEDED(control->QueryInterface(kIidAudioSessionControl2,
-                                                          (void**)&control2)) &&
-                        control2 != nullptr) {
-                        DWORD pid = 0;
-                        control2->GetProcessId(&pid);
-                        AudioSessionState state = AudioSessionStateExpired;
-                        control2->GetState(&state);
-                        if (pid == currentPid && state != AudioSessionStateExpired) {
-                            ISimpleAudioVolume* simple = nullptr;
-                            if (SUCCEEDED(control2->QueryInterface(kIidSimpleAudioVolume,
-                                                                   (void**)&simple)) &&
-                                simple != nullptr) {
-                                Candidate candidate;
-                                candidate.volume = simple;
-                                candidate.control = control2;
-                                candidate.deviceId = deviceId;
-                                candidate.state = (int)state;
-                                LPWSTR sid = nullptr;
-                                if (SUCCEEDED(control2->GetSessionIdentifier(&sid)) &&
-                                    sid != nullptr) {
-                                    candidate.sessionId = wideToUtf8Local(sid);
-                                    CoTaskMemFree(sid);
-                                }
-                                control2 = nullptr;  // 所有权转移
-                                IAudioMeterInformation* meter = nullptr;
-                                if (SUCCEEDED(candidate.control->QueryInterface(
-                                        kIidAudioMeterInformation, (void**)&meter)) &&
-                                    meter != nullptr) {
-                                    candidate.meter = meter;
-                                }
-                                candidates.push_back(candidate);
-                            }
-                        }
-                        if (control2 != nullptr) control2->Release();
-                    }
-                    control->Release();
-                }
-                sessions->Release();
-            }
-            manager->Release();
-        }
-        device->Release();
-    }
-    collection->Release();
+        candidates.push_back(std::move(candidate));
+    });
 
     // 注意：同一条设备上可能同时存在本进程的两个会话（VLC 重建音频输出后旧会话可能残留），
     // 只挑一个会挑到“不出声”的那个：音量写进去没效果。这里把该设备上的会话全部绑定。

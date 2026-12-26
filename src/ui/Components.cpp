@@ -235,6 +235,14 @@ float textWidth(ImFont* font, float size, const std::string& text) {
     return richTextWidth(font, size, text);
 }
 
+void textWithFont(ImFont* font, const std::string& text, ImU32 color) {
+    ImGui::PushFont(font);
+    ImGui::PushStyleColor(ImGuiCol_Text, Vec4(color));
+    ImGui::TextUnformatted(text.c_str());
+    ImGui::PopStyleColor();
+    ImGui::PopFont();
+}
+
 }  // namespace
 
 void Place(float x, float y) { ImGui::SetCursorPos(ImVec2(x, y)); }
@@ -245,53 +253,12 @@ float MeasureText(ImFont* font, float size, const std::string& text) {
 
 std::string DisplayText(const std::string& text) { return sanitizeForDisplay(text); }
 
-void TextBody(const std::string& text, ImU32 color) {
-    ImGui::PushFont(GetFonts().body);
-    ImGui::PushStyleColor(ImGuiCol_Text, Vec4(color));
-    ImGui::TextUnformatted(text.c_str());
-    ImGui::PopStyleColor();
-    ImGui::PopFont();
-}
-
-void TextBodySm(const std::string& text, ImU32 color) {
-    ImGui::PushFont(GetFonts().small);
-    ImGui::PushStyleColor(ImGuiCol_Text, Vec4(color));
-    ImGui::TextUnformatted(text.c_str());
-    ImGui::PopStyleColor();
-    ImGui::PopFont();
-}
-
-void TextLabel(const std::string& text, ImU32 color) {
-    ImGui::PushFont(GetFonts().small);
-    ImGui::PushStyleColor(ImGuiCol_Text, Vec4(color));
-    ImGui::TextUnformatted(text.c_str());
-    ImGui::PopStyleColor();
-    ImGui::PopFont();
-}
-
-void TextTitle(const std::string& text, ImU32 color) {
-    ImGui::PushFont(GetFonts().title);
-    ImGui::PushStyleColor(ImGuiCol_Text, Vec4(color));
-    ImGui::TextUnformatted(text.c_str());
-    ImGui::PopStyleColor();
-    ImGui::PopFont();
-}
-
-void TextXl(const std::string& text, ImU32 color) {
-    ImGui::PushFont(GetFonts().xl);
-    ImGui::PushStyleColor(ImGuiCol_Text, Vec4(color));
-    ImGui::TextUnformatted(text.c_str());
-    ImGui::PopStyleColor();
-    ImGui::PopFont();
-}
-
-void TextNumber(const std::string& text, ImU32 color) {
-    ImGui::PushFont(GetFonts().small);
-    ImGui::PushStyleColor(ImGuiCol_Text, Vec4(color));
-    ImGui::TextUnformatted(text.c_str());
-    ImGui::PopStyleColor();
-    ImGui::PopFont();
-}
+void TextBody(const std::string& text, ImU32 color) { textWithFont(GetFonts().body, text, color); }
+void TextBodySm(const std::string& text, ImU32 color) { textWithFont(GetFonts().small, text, color); }
+void TextLabel(const std::string& text, ImU32 color) { textWithFont(GetFonts().small, text, color); }
+void TextTitle(const std::string& text, ImU32 color) { textWithFont(GetFonts().title, text, color); }
+void TextXl(const std::string& text, ImU32 color) { textWithFont(GetFonts().xl, text, color); }
+void TextNumber(const std::string& text, ImU32 color) { textWithFont(GetFonts().small, text, color); }
 
 void TextEllipsis(const std::string& rawText, float maxWidth, ImFont* font, ImU32 color, ImVec2 pos) {
     ImGui::PushFont(font);
@@ -387,7 +354,6 @@ bool IconButton(const char* id, uint32_t icon, float size, float iconSize, ImU32
 
 bool PrimaryButton(const char* id, const std::string& label, uint32_t icon, float height) {
     ImGui::PushID(id);
-    const ImFont* font = GetFonts().body;
     const std::string glyph = icon != 0 ? Icons::Utf8(icon) : std::string();
     const float iconWidth = glyph.empty() ? 0.0f : textWidth(GetFonts().body, 17.0f, glyph) + 7.0f;
     const float labelWidth = textWidth(GetFonts().body, 18.0f, label);
@@ -410,7 +376,6 @@ bool PrimaryButton(const char* id, const std::string& label, uint32_t icon, floa
     }
     drawTextAt(GetFonts().body, 18.0f,
                ImVec2(x, pos.y + (height - 18.0f) / 2.0f - 1.0f), Colors::White, label);
-    (void)font;
     ImGui::PopID();
     return pressed;
 }

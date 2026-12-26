@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <fstream>
 #include <sstream>
+#include <stdexcept>
 
 #include <nlohmann/json.hpp>
 
@@ -132,6 +133,43 @@ std::vector<std::pair<std::string, std::string>> apiHeaders(const std::string& c
     };
     if (!cookie.empty()) headers.emplace_back("Cookie", cookie);
     return headers;
+}
+struct ApiFailure : std::runtime_error { using std::runtime_error::runtime_error; };
+
+nlohmann::json responseData(const net::HttpResponse& response, const char* codeLabel, const char* parseLabel) {
+    nlohmann::json root;
+    try {
+        root = nlohmann::json::parse(response.body);
+    } catch (const std::exception& exception) {
+        throw ApiFailure(std::string(parseLabel) + "解析失败：" + exception.what());
+    }
+    const int code = root.value("code", -1);
+    if (code != 0) {
+        throw ApiFailure(std::string(codeLabel) + "返回 code=" + std::to_string(code) + " " +
+                         root.value("message", std::string()));
+    }
+    return root.value("data", nlohmann::json::object());
+}
+
+nlohmann::json apiData(const std::string& url, const std::string& cookie, const char* codeLabel,
+                       const char* parseLabel) {
+    net::HttpResponse response;
+    std::string error;
+    if (!net::httpGet(url, apiHeaders(cookie), &response, &error)) throw ApiFailure(error);
+    return responseData(response, codeLabel, parseLabel);
+}
+
+bool applyMixinKey(const nlohmann::json& data, std::string& mixinKey, uint64_t& fetchedTick) {
+    const nlohmann::json wbiImg = data.value("wbi_img", nlohmann::json::object());
+    const std::string raw =
+        fileKeyOf(wbiImg.value("img_url", std::string())) + fileKeyOf(wbiImg.value("sub_url", std::string()));
+    if (raw.size() < 64) return false;
+    std::string permuted;
+    permuted.reserve(64);
+    for (int index : kMixinKeyEncTab) permuted.push_back(raw[(size_t)index]);
+    mixinKey = permuted.substr(0, 32);
+    fetchedTick = GetTickCount64();
+    return true;
 }
 
 }  // namespace
@@ -299,30 +337,18 @@ std::string BiliService::parseBvid(const std::string& input) {
 
 std::string BiliService::ensureMixinKey(bool forceRefresh) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
-    const uint64_t now = GetTickCount64();
     constexpr uint64_t kTtlMs = 24ull * 60ull * 60ull * 1000ull;
-    if (!forceRefresh && !mixinKey_.empty() && now - mixinFetchedTick_ < kTtlMs) return mixinKey_;
-
-    const std::string cookie = cookieHeader();
+    if (!forceRefresh && !mixinKey_.empty() && GetTickCount64() - mixinFetchedTick_ < kTtlMs) return mixinKey_;
     net::HttpResponse response;
     std::string error;
-    if (!net::httpGet("https://api.bilibili.com/x/web-interface/nav", apiHeaders(cookie), &response, &error)) {
+    if (!net::httpGet("https://api.bilibili.com/x/web-interface/nav", apiHeaders(cookieHeader()), &response, &error)) {
         AppLog::warn(kTag, "获取 nav 失败：" + error);
         return mixinKey_;
     }
     try {
         const nlohmann::json root = nlohmann::json::parse(response.body);
         const nlohmann::json data = root.value("data", nlohmann::json::object());
-        const nlohmann::json wbiImg = data.value("wbi_img", nlohmann::json::object());
-        const std::string imgUrl = wbiImg.value("img_url", std::string());
-        const std::string subUrl = wbiImg.value("sub_url", std::string());
-        const std::string raw = fileKeyOf(imgUrl) + fileKeyOf(subUrl);
-        if (raw.size() >= 64) {
-            std::string permuted;
-            permuted.reserve(64);
-            for (int index : kMixinKeyEncTab) permuted.push_back(raw[(size_t)index]);
-            mixinKey_ = permuted.substr(0, 32);
-            mixinFetchedTick_ = now;
+        if (applyMixinKey(data, mixinKey_, mixinFetchedTick_)) {
             AppLog::info(kTag, "WBI mixin_key 已刷新：" + mixinKey_);
         }
     } catch (const std::exception& exception) {
@@ -344,10 +370,9 @@ std::map<std::string, std::string> BiliService::signParams(
 NavInfo BiliService::fetchNav() {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     NavInfo info;
-    const std::string cookie = cookieHeader();
     net::HttpResponse response;
     std::string error;
-    if (!net::httpGet("https://api.bilibili.com/x/web-interface/nav", apiHeaders(cookie), &response, &error)) {
+    if (!net::httpGet("https://api.bilibili.com/x/web-interface/nav", apiHeaders(cookieHeader()), &response, &error)) {
         info.message = error;
         return info;
     }
@@ -358,16 +383,7 @@ NavInfo BiliService::fetchNav() {
         info.loggedIn = data.value("isLogin", false);
         info.userName = data.value("uname", std::string());
         info.userId = data.value("mid", (long long)0);
-        const nlohmann::json wbiImg = data.value("wbi_img", nlohmann::json::object());
-        const std::string imgUrl = wbiImg.value("img_url", std::string());
-        const std::string subUrl = wbiImg.value("sub_url", std::string());
-        const std::string raw = fileKeyOf(imgUrl) + fileKeyOf(subUrl);
-        if (raw.size() >= 64) {
-            std::string permuted;
-            for (int index : kMixinKeyEncTab) permuted.push_back(raw[(size_t)index]);
-            mixinKey_ = permuted.substr(0, 32);
-            mixinFetchedTick_ = GetTickCount64();
-        }
+        applyMixinKey(data, mixinKey_, mixinFetchedTick_);
         if (info.loggedIn) {
             loggedIn_ = true;
             userName_ = info.userName;
@@ -377,8 +393,7 @@ NavInfo BiliService::fetchNav() {
             userName_.clear();
             userId_ = 0;
         }
-        AppLog::info(kTag, "nav: loggedIn=" + std::string(info.loggedIn ? "true" : "false") +
-                             " uname=" + info.userName);
+        AppLog::info(kTag, "nav: loggedIn=" + std::string(info.loggedIn ? "true" : "false") + " uname=" + info.userName);
     } catch (const std::exception& exception) {
         info.message = std::string("nav 解析失败：") + exception.what();
     }
@@ -388,32 +403,18 @@ NavInfo BiliService::fetchNav() {
 VideoInfo BiliService::fetchVideo(const std::string& bvid) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     VideoInfo info;
-    net::HttpResponse response;
-    std::string error;
-    const std::string url = "https://api.bilibili.com/x/web-interface/view?bvid=" + bvid;
-    if (!net::httpGet(url, apiHeaders(cookieHeader()), &response, &error)) {
-        info.message = error;
-        return info;
-    }
     try {
-        const nlohmann::json root = nlohmann::json::parse(response.body);
-        const int code = root.value("code", -1);
-        if (code != 0) {
-            info.message = std::string("view 接口返回 code=") + std::to_string(code) + " " +
-                           root.value("message", std::string());
-            return info;
-        }
-        const nlohmann::json data = root.value("data", nlohmann::json::object());
+        const nlohmann::json data =
+            apiData("https://api.bilibili.com/x/web-interface/view?bvid=" + bvid, cookieHeader(), "view 接口", "view ");
         info.ok = true;
         info.bvid = data.value("bvid", bvid);
         info.cid = data.value("cid", (long long)0);
         info.title = data.value("title", std::string());
-        const nlohmann::json owner = data.value("owner", nlohmann::json::object());
-        info.artist = owner.value("name", std::string());
+        info.artist = data.value("owner", nlohmann::json::object()).value("name", std::string());
         info.coverUrl = data.value("pic", std::string());
         info.durationMs = (long long)data.value("duration", 0) * 1000;
     } catch (const std::exception& exception) {
-        info.message = std::string("view 解析失败：") + exception.what();
+        info.message = exception.what();
     }
     return info;
 }
@@ -421,77 +422,39 @@ VideoInfo BiliService::fetchVideo(const std::string& bvid) {
 AudioStreamInfo BiliService::resolveAudio(const std::string& bvid, long long cid, int qualityId) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     AudioStreamInfo info;
-
-    std::map<std::string, std::string> params = {
+    const std::map<std::string, std::string> params = {
         {"bvid", bvid}, {"cid", std::to_string(cid)}, {"fnval", "4048"},
         {"fnver", "0"}, {"fourk", "1"}, {"qn", "0"},
     };
     auto tryFetch = [&](const std::string& baseUrl, const std::map<std::string, std::string>& queryParams) {
-        const std::string url = baseUrl + buildQuery(queryParams);
-        net::HttpResponse response;
-        std::string error;
-        if (!net::httpGet(url, apiHeaders(cookieHeader()), &response, &error)) {
-            info.message = error;
-            return false;
-        }
         try {
-            const nlohmann::json root = nlohmann::json::parse(response.body);
-            const int code = root.value("code", -1);
-            if (code != 0) {
-                info.message = std::string("playurl 返回 code=") + std::to_string(code) + " " +
-                               root.value("message", std::string());
-                return false;
-            }
-            const nlohmann::json data = root.value("data", nlohmann::json::object());
-            const nlohmann::json dash = data.value("dash", nlohmann::json::object());
-            const nlohmann::json audio = dash.value("audio", nlohmann::json::array());
-
-            struct Candidate {
-                int id = 0;
-                std::string baseUrl;
-                std::vector<std::string> backups;
-                long long bandwidth = 0;
-            };
+            const nlohmann::json data = apiData(baseUrl + buildQuery(queryParams), cookieHeader(), "playurl ", "playurl ");
+            const nlohmann::json audio = data.value("dash", nlohmann::json::object()).value("audio", nlohmann::json::array());
+            struct Candidate { int id = 0; std::string baseUrl; std::vector<std::string> backups; long long bandwidth = 0; };
             std::vector<Candidate> candidates;
             for (const auto& item : audio) {
                 Candidate candidate;
                 candidate.id = item.value("id", 0);
                 candidate.baseUrl = item.value("baseUrl", std::string());
                 if (candidate.baseUrl.empty()) candidate.baseUrl = item.value("base_url", std::string());
-                if (item.contains("backupUrl")) {
-                    const auto& backups = item["backupUrl"];
-                    if (backups.is_array()) {
-                        for (const auto& backup : backups) {
-                            if (backup.is_string()) candidate.backups.push_back(backup.get<std::string>());
-                        }
+                if (item.contains("backupUrl") && item["backupUrl"].is_array()) {
+                    for (const auto& backup : item["backupUrl"]) {
+                        if (backup.is_string()) candidate.backups.push_back(backup.get<std::string>());
                     }
                 }
                 candidate.bandwidth = item.value("bandwidth", (long long)0);
                 if (!candidate.baseUrl.empty()) candidates.push_back(std::move(candidate));
             }
-
-            std::sort(candidates.begin(), candidates.end(),
-                      [](const Candidate& left, const Candidate& right) {
-                          return left.bandwidth > right.bandwidth;
-                      });
-
-            const Candidate* picked = nullptr;
-            if (qualityId > 0) {
-                for (const auto& candidate : candidates) {
-                    if (candidate.id == qualityId) { picked = &candidate; break; }
-                }
-            }
-            if (picked == nullptr) {
-                const int autoChain[3] = {30280, 30232, 30216};
-                for (int wanted : autoChain) {
-                    for (const auto& candidate : candidates) {
-                        if (candidate.id == wanted) { picked = &candidate; break; }
-                    }
-                    if (picked != nullptr) break;
-                }
-            }
+            std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {
+                return a.bandwidth > b.bandwidth;
+            });
+            auto pick = [&](int id) -> const Candidate* {
+                for (const auto& candidate : candidates) if (candidate.id == id) return &candidate;
+                return nullptr;
+            };
+            const Candidate* picked = qualityId > 0 ? pick(qualityId) : nullptr;
+            for (int wanted : {30280, 30232, 30216}) if (picked == nullptr) picked = pick(wanted);
             if (picked == nullptr && !candidates.empty()) picked = &candidates.front();
-
             if (picked != nullptr) {
                 info.ok = true;
                 info.url = picked->baseUrl;
@@ -502,26 +465,21 @@ AudioStreamInfo BiliService::resolveAudio(const std::string& bvid, long long cid
                 info.message = "取流成功";
                 return true;
             }
-
-            // dash 为空时用 durl 兜底
-            const nlohmann::json durl = data.value("durl", nlohmann::json::array());
-            for (const auto& item : durl) {
+            for (const auto& item : data.value("durl", nlohmann::json::array())) {
                 const std::string url = item.value("url", std::string());
-                if (!url.empty()) {
-                    info.ok = true;
-                    info.url = url;
-                    info.deadlineEpochSeconds = parseDeadlineEpochSeconds(url);
-                    info.qualityId = data.value("quality", 0);
-                    info.message = "取流成功（durl）";
-                    return true;
-                }
+                if (url.empty()) continue;
+                info.ok = true;
+                info.url = url;
+                info.deadlineEpochSeconds = parseDeadlineEpochSeconds(url);
+                info.qualityId = data.value("quality", 0);
+                info.message = "取流成功（durl）";
+                return true;
             }
             info.message = "playurl 没有返回音频流";
-            return false;
         } catch (const std::exception& exception) {
-            info.message = std::string("playurl 解析失败：") + exception.what();
-            return false;
+            info.message = exception.what();
         }
+        return false;
     };
 
     if (!mixinKey_.empty() || !ensureMixinKey(false).empty()) {
@@ -589,28 +547,15 @@ void appendCookiesFromUrl(const std::string& url, std::map<std::string, std::str
 QrCodeInfo BiliService::qrGenerate() {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     QrCodeInfo info;
-    net::HttpResponse response;
-    std::string error;
-    if (!net::httpGet("https://passport.bilibili.com/x/passport-login/web/qrcode/generate",
-                      apiHeaders(std::string()), &response, &error)) {
-        info.message = error;
-        return info;
-    }
     try {
-        const nlohmann::json root = nlohmann::json::parse(response.body);
-        const int code = root.value("code", -1);
-        if (code != 0) {
-            info.message = std::string("二维码接口返回 code=") + std::to_string(code) + " " +
-                           root.value("message", std::string());
-            return info;
-        }
-        const nlohmann::json data = root.value("data", nlohmann::json::object());
+        const nlohmann::json data = apiData(
+            "https://passport.bilibili.com/x/passport-login/web/qrcode/generate", "", "二维码接口", "二维码");
         info.url = data.value("url", std::string());
         info.key = data.value("qrcode_key", std::string());
         info.ok = !info.url.empty() && !info.key.empty();
         if (!info.ok) info.message = "二维码接口没有返回 url / qrcode_key";
     } catch (const std::exception& exception) {
-        info.message = std::string("二维码解析失败：") + exception.what();
+        info.message = exception.what();
     }
     return info;
 }
@@ -675,27 +620,11 @@ std::string joinUrl(const char* base,
 std::vector<FavFolder> BiliService::favFolders(long long mid, std::string* error) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     std::vector<FavFolder> folders;
-    std::map<std::string, std::string> params = {{"up_mid", std::to_string(mid)}};
-    const auto signedParams = signParams(params, ensureMixinKey(false));
-    net::HttpResponse response;
-    std::string httpError;
-    if (!net::httpGet(joinUrl("https://api.bilibili.com/x/v3/fav/folder/created/list-all?",
-                             signedParams),
-                      apiHeaders(cookieHeader()), &response, &httpError)) {
-        if (error) *error = httpError;
-        return folders;
-    }
     try {
-        const nlohmann::json root = nlohmann::json::parse(response.body);
-        const int code = root.value("code", -1);
-        if (code != 0) {
-            if (error) {
-                *error = std::string("收藏夹列表返回 code=") + std::to_string(code) + " " +
-                         root.value("message", std::string());
-            }
-            return folders;
-        }
-        const nlohmann::json data = root.value("data", nlohmann::json::object());
+        const nlohmann::json data = apiData(
+            joinUrl("https://api.bilibili.com/x/v3/fav/folder/created/list-all?",
+                    signParams({{"up_mid", std::to_string(mid)}}, ensureMixinKey(false))),
+            cookieHeader(), "收藏夹列表", "收藏夹列表");
         for (const auto& item : data.value("list", nlohmann::json::array())) {
             FavFolder folder;
             folder.id = item.value("id", (int64_t)0);
@@ -704,45 +633,27 @@ std::vector<FavFolder> BiliService::favFolders(long long mid, std::string* error
             if (folder.id != 0 && !folder.title.empty()) folders.push_back(std::move(folder));
         }
     } catch (const std::exception& exception) {
-        if (error) *error = std::string("收藏夹列表解析失败：") + exception.what();
+        if (error != nullptr) *error = exception.what();
     }
     AppLog::info(kTag, "收藏夹列表：" + std::to_string(folders.size()) + " 个");
     return folders;
 }
 
-ImportedSongsResult BiliService::importFavFolder(long long mediaId,
-                                                const ImportProgressFn& progress) {
+ImportedSongsResult BiliService::importFavFolder(long long mediaId, const ImportProgressFn& progress) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     ImportedSongsResult result;
     constexpr int kPageSize = 20;
     constexpr int kMaxPages = 50;
     std::string folderTitle;
-    int page = 1;
-    bool hasMore = true;
-    while (hasMore && page <= kMaxPages) {
-        std::map<std::string, std::string> params = {
-            {"media_id", std::to_string(mediaId)},
-            {"pn", std::to_string(page)},
-            {"ps", std::to_string(kPageSize)},
-            {"platform", "web"},
-        };
-        net::HttpResponse response;
-        std::string httpError;
-        if (!net::httpGet(joinUrl("https://api.bilibili.com/x/v3/fav/resource/list?",
-                                 signParams(params, ensureMixinKey(false))),
-                          apiHeaders(cookieHeader()), &response, &httpError)) {
-            result.message = httpError;
-            return result;
-        }
+    for (int page = 1; page <= kMaxPages; ++page) {
         try {
-            const nlohmann::json root = nlohmann::json::parse(response.body);
-            const int code = root.value("code", -1);
-            if (code != 0) {
-                result.message = std::string("收藏夹内容返回 code=") + std::to_string(code) + " " +
-                                 root.value("message", std::string());
-                return result;
-            }
-            const nlohmann::json data = root.value("data", nlohmann::json::object());
+            const nlohmann::json data = apiData(
+                joinUrl("https://api.bilibili.com/x/v3/fav/resource/list?",
+                        signParams({{"media_id", std::to_string(mediaId)},
+                                    {"pn", std::to_string(page)},
+                                    {"ps", std::to_string(kPageSize)},
+                                    {"platform", "web"}}, ensureMixinKey(false))),
+                cookieHeader(), "收藏夹内容", "收藏夹内容");
             const nlohmann::json info = data.value("info", nlohmann::json::object());
             if (folderTitle.empty()) folderTitle = info.value("title", std::string());
             result.total = info.value("media_count", result.total);
@@ -753,20 +664,18 @@ ImportedSongsResult BiliService::importFavFolder(long long mediaId,
                 song.title = media.value("title", std::string());
                 song.coverUrl = media.value("cover", std::string());
                 song.durationMs = (int64_t)media.value("duration", 0) * 1000;
-                const nlohmann::json upper = media.value("upper", nlohmann::json::object());
-                song.artist = upper.value("name", std::string());
+                song.artist = media.value("upper", nlohmann::json::object()).value("name", std::string());
                 result.songs.push_back(std::move(song));
             }
-            hasMore = data.value("has_more", false);
             if (progress) {
                 progress("正在导入「" + folderTitle + "」：已读取 " +
                              std::to_string(result.songs.size()) + " 首",
                          (int)result.songs.size(),
                          result.total > 0 ? result.total : (int)result.songs.size());
             }
-            ++page;
+            if (!data.value("has_more", false)) break;
         } catch (const std::exception& exception) {
-            result.message = std::string("收藏夹内容解析失败：") + exception.what();
+            result.message = exception.what();
             return result;
         }
     }
@@ -779,25 +688,11 @@ ImportedSongsResult BiliService::importFavFolder(long long mediaId,
 ImportedSongsResult BiliService::importToView(const ImportProgressFn& progress) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     ImportedSongsResult result;
-    std::map<std::string, std::string> params = {
-        {"access_key", ""}, {"pn", "1"}, {"ps", "50"}};
-    net::HttpResponse response;
-    std::string httpError;
-    if (!net::httpGet(joinUrl("https://api.bilibili.com/x/v2/history/toview?",
-                             signParams(params, ensureMixinKey(false))),
-                      apiHeaders(cookieHeader()), &response, &httpError)) {
-        result.message = httpError;
-        return result;
-    }
     try {
-        const nlohmann::json root = nlohmann::json::parse(response.body);
-        const int code = root.value("code", -1);
-        if (code != 0) {
-            result.message = std::string("稍后再看返回 code=") + std::to_string(code) + " " +
-                             root.value("message", std::string());
-            return result;
-        }
-        const nlohmann::json data = root.value("data", nlohmann::json::object());
+        const nlohmann::json data = apiData(
+            joinUrl("https://api.bilibili.com/x/v2/history/toview?",
+                    signParams({{"access_key", ""}, {"pn", "1"}, {"ps", "50"}}, ensureMixinKey(false))),
+            cookieHeader(), "稍后再看", "稍后再看");
         for (const auto& item : data.value("list", nlohmann::json::array())) {
             ImportedSong song;
             song.bvid = item.value("bvid", std::string());
@@ -806,17 +701,16 @@ ImportedSongsResult BiliService::importToView(const ImportProgressFn& progress) 
             song.title = item.value("title", std::string());
             song.coverUrl = item.value("pic", std::string());
             song.durationMs = (int64_t)item.value("duration", 0) * 1000;
-            const nlohmann::json owner = item.value("owner", nlohmann::json::object());
-            song.artist = owner.value("name", std::string());
+            song.artist = item.value("owner", nlohmann::json::object()).value("name", std::string());
             result.songs.push_back(std::move(song));
         }
-        if (progress) {
-            progress("正在导入「稍后再看」：已读取 " + std::to_string(result.songs.size()) + " 首",
-                     (int)result.songs.size(), (int)result.songs.size());
-        }
     } catch (const std::exception& exception) {
-        result.message = std::string("稍后再看解析失败：") + exception.what();
+        result.message = exception.what();
         return result;
+    }
+    if (progress) {
+        progress("正在导入「稍后再看」：已读取 " + std::to_string(result.songs.size()) + " 首",
+                 (int)result.songs.size(), (int)result.songs.size());
     }
     result.total = (int)result.songs.size();
     result.ok = true;
@@ -889,65 +783,36 @@ int64_t parseDurationText(const std::string& text) {
 
 }  // namespace
 
-ImportedSongsResult BiliService::importSpaceUploads(long long mid,
-                                                   const ImportProgressFn& progress) {
+ImportedSongsResult BiliService::importSpaceUploads(long long mid, const ImportProgressFn& progress) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     ImportedSongsResult result;
-    // 先取 UP 主昵称（拿不到就用「UP主 mid」）
     {
         net::HttpResponse response;
         std::string httpError;
-        const std::string url =
-            "https://api.bilibili.com/x/web-interface/card?mid=" + std::to_string(mid);
+        const std::string url = "https://api.bilibili.com/x/web-interface/card?mid=" + std::to_string(mid);
         if (net::httpGet(url, apiHeaders(cookieHeader()), &response, &httpError)) {
             try {
                 const nlohmann::json root = nlohmann::json::parse(response.body);
                 if (root.value("code", -1) == 0) {
-                    const nlohmann::json data = root.value("data", nlohmann::json::object());
-                    const nlohmann::json card = data.value("card", nlohmann::json::object());
-                    result.suggestedTitle = card.value("name", std::string());
+                    result.suggestedTitle = root.value("data", nlohmann::json::object())
+                        .value("card", nlohmann::json::object()).value("name", std::string());
                 }
             } catch (const std::exception&) {
             }
         }
     }
-    if (result.suggestedTitle.empty()) {
-        result.suggestedTitle = "UP主 " + std::to_string(mid);
-    }
+    if (result.suggestedTitle.empty()) result.suggestedTitle = "UP主 " + std::to_string(mid);
     const std::string name = result.suggestedTitle;
-
-    int page = 1;
-    constexpr int kMaxPages = 50;
-    while (page <= kMaxPages) {
-        std::map<std::string, std::string> params = {
-            {"mid", std::to_string(mid)},
-            {"pn", std::to_string(page)},
-            {"ps", "30"},
-            {"order", "pubdate"},
-            {"platform", "web"},
-            {"web_location", "1550101"},
-        };
-        net::HttpResponse response;
-        std::string httpError;
-        if (!net::httpGet(joinUrl("https://api.bilibili.com/x/space/wbi/arc/search?",
-                                 signParams(params, ensureMixinKey(false))),
-                          apiHeaders(cookieHeader()), &response, &httpError)) {
-            result.message = httpError;
-            return result;
-        }
+    for (int page = 1; page <= 50; ++page) {
         try {
-            const nlohmann::json root = nlohmann::json::parse(response.body);
-            const int code = root.value("code", -1);
-            if (code != 0) {
-                result.message = std::string("UP主投稿返回 code=") + std::to_string(code) + " " +
-                                 root.value("message", std::string());
-                return result;
-            }
-            const nlohmann::json data = root.value("data", nlohmann::json::object());
-            const nlohmann::json pageInfo = data.value("page", nlohmann::json::object());
-            result.total = pageInfo.value("count", result.total);
-            const nlohmann::json list = data.value("list", nlohmann::json::object());
-            const nlohmann::json vlist = list.value("vlist", nlohmann::json::array());
+            const nlohmann::json data = apiData(
+                joinUrl("https://api.bilibili.com/x/space/wbi/arc/search?",
+                        signParams({{"mid", std::to_string(mid)}, {"pn", std::to_string(page)}, {"ps", "30"},
+                                    {"order", "pubdate"}, {"platform", "web"}, {"web_location", "1550101"}},
+                                   ensureMixinKey(false))),
+                cookieHeader(), "UP主投稿", "UP主投稿");
+            result.total = data.value("page", nlohmann::json::object()).value("count", result.total);
+            const nlohmann::json vlist = data.value("list", nlohmann::json::object()).value("vlist", nlohmann::json::array());
             if (vlist.empty()) break;
             for (const auto& item : vlist) {
                 ImportedSong song;
@@ -965,9 +830,8 @@ ImportedSongsResult BiliService::importSpaceUploads(long long mid,
                          (int)result.songs.size(),
                          result.total > 0 ? result.total : (int)result.songs.size());
             }
-            ++page;
         } catch (const std::exception& exception) {
-            result.message = std::string("UP主投稿解析失败：") + exception.what();
+            result.message = exception.what();
             return result;
         }
     }
@@ -980,43 +844,22 @@ ImportedSongsResult BiliService::importSpaceUploads(long long mid,
 ImportedSongsResult BiliService::importSeason(long long seasonId, const ImportProgressFn& progress) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     ImportedSongsResult result;
-    int page = 1;
-    constexpr int kMaxPages = 50;
-    while (page <= kMaxPages) {
-        std::map<std::string, std::string> params = {
-            {"season_id", std::to_string(seasonId)},
-            {"page_num", std::to_string(page)},
-            {"page_size", "30"},
-        };
-        net::HttpResponse response;
-        std::string httpError;
-        if (!net::httpGet(joinUrl("https://api.bilibili.com/x/polymer/web-space/seasons_archives_list?",
-                                 signParams(params, ensureMixinKey(false))),
-                          apiHeaders(cookieHeader()), &response, &httpError)) {
-            result.message = httpError;
-            return result;
-        }
+    for (int page = 1; page <= 50; ++page) {
         try {
-            const nlohmann::json root = nlohmann::json::parse(response.body);
-            const int code = root.value("code", -1);
-            if (code != 0) {
-                result.message = std::string("合集接口返回 code=") + std::to_string(code) + " " +
-                                 root.value("message", std::string());
-                return result;
-            }
-            const nlohmann::json data = root.value("data", nlohmann::json::object());
-            const nlohmann::json meta = data.value("meta", nlohmann::json::object());
+            const nlohmann::json data = apiData(
+                joinUrl("https://api.bilibili.com/x/polymer/web-space/seasons_archives_list?",
+                        signParams({{"season_id", std::to_string(seasonId)}, {"page_num", std::to_string(page)},
+                                    {"page_size", "30"}}, ensureMixinKey(false))),
+                cookieHeader(), "合集接口", "合集");
             if (result.suggestedTitle.empty()) {
-                result.suggestedTitle = meta.value("name", std::string());
+                result.suggestedTitle = data.value("meta", nlohmann::json::object()).value("name", std::string());
             }
-            const nlohmann::json pageInfo = data.value("page", nlohmann::json::object());
-            result.total = pageInfo.value("total", result.total);
+            result.total = data.value("page", nlohmann::json::object()).value("total", result.total);
             const nlohmann::json archives = data.value("archives", nlohmann::json::array());
             if (archives.empty()) break;
             for (const auto& item : archives) {
                 ImportedSong song;
                 song.bvid = item.value("bvid", std::string());
-                // 合集接口不返回 cid，先占位，循环结束后统一用 view 接口补齐
                 song.cid = item.value("cid", (int64_t)0);
                 if (song.bvid.empty()) continue;
                 song.title = item.value("title", std::string());
@@ -1031,9 +874,8 @@ ImportedSongsResult BiliService::importSeason(long long seasonId, const ImportPr
                          (int)result.songs.size(),
                          result.total > 0 ? result.total : (int)result.songs.size());
             }
-            ++page;
         } catch (const std::exception& exception) {
-            result.message = std::string("合集解析失败：") + exception.what();
+            result.message = exception.what();
             return result;
         }
     }

@@ -84,6 +84,7 @@ private:
     void releasePlayer();
     bool createInstance(std::string* error);
     void applyDeviceMediaOptions();  // 把设备写进 media 选项（aout 会继承）
+    bool beginPlayback(std::string* error);
 
     void* library_ = nullptr;                 // HMODULE
     void* instance_ = nullptr;                // libvlc_instance_t*

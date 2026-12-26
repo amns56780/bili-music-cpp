@@ -262,6 +262,28 @@ void VlcEngine::applyDeviceMediaOptions() {
                                   (":" + std::string("mmdevice-audio-device=") + outputDeviceId_).c_str());
 }
 
+bool VlcEngine::beginPlayback(std::string* error) {
+    player_ = api_->libvlc_media_player_new_from_media(media_);
+    if (!player_) {
+        appendError(error, "创建播放器失败");
+        return false;
+    }
+    applyOutputDevice();
+    if (api_->libvlc_media_player_play(player_) != 0) {
+        appendError(error, "启动播放失败");
+        return false;
+    }
+    // 新曲目：音频输出会重建，音量写出状态重置，pumpVolume 会重新下发一次
+    pausedRequested_ = false;
+    pausedAt_ = {};
+    volumeApplied_ = false;
+    lastVlcVolume_ = -1;
+    volumeDirty_ = true;
+    appVolume_.resetRetryThrottle();
+    pumpVolume();
+    return true;
+}
+
 bool VlcEngine::createInstance(std::string* error) {
     // 和 Java 版一致：不做视频、安静启动、只播音频
     // 自检时可以用 BILIMUSIC_VLC_VERBOSE=1 打开 VLC 日志（排查暂停/恢复、aout 重建）
@@ -354,25 +376,7 @@ bool VlcEngine::playPath(const std::wstring& path, std::string* error) {
         appendError(error, "无法打开文件：" + wideToUtf8(path));
         return false;
     }
-    player_ = api_->libvlc_media_player_new_from_media(media_);
-    if (!player_) {
-        appendError(error, "创建播放器失败");
-        return false;
-    }
-    applyOutputDevice();
-    if (api_->libvlc_media_player_play(player_) != 0) {
-        appendError(error, "启动播放失败");
-        return false;
-    }
-    // 新曲目：音频输出会重建，音量写出状态重置，pumpVolume 会重新下发一次
-    pausedRequested_ = false;
-    pausedAt_ = {};
-    volumeApplied_ = false;
-    lastVlcVolume_ = -1;
-    volumeDirty_ = true;
-    appVolume_.resetRetryThrottle();
-    pumpVolume();
-    return true;
+    return beginPlayback(error);
 }
 
 bool VlcEngine::playUrl(const std::string& url, const std::string& referrer,
@@ -401,24 +405,7 @@ bool VlcEngine::playUrl(const std::string& url, const std::string& referrer,
         api_->libvlc_media_add_option(media_, (":" + std::string("http-user-agent=") + userAgent).c_str());
     applyDeviceMediaOptions();
     }
-    player_ = api_->libvlc_media_player_new_from_media(media_);
-    if (!player_) {
-        appendError(error, "创建播放器失败");
-        return false;
-    }
-    applyOutputDevice();
-    if (api_->libvlc_media_player_play(player_) != 0) {
-        appendError(error, "启动播放失败");
-        return false;
-    }
-    pausedRequested_ = false;
-    pausedAt_ = {};
-    volumeApplied_ = false;
-    lastVlcVolume_ = -1;
-    volumeDirty_ = true;
-    appVolume_.resetRetryThrottle();
-    pumpVolume();
-    return true;
+    return beginPlayback(error);
 }
 
 

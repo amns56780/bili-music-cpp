@@ -174,6 +174,7 @@
 | 本文 §14 | 2026-12-20：C++ v1.1.9 GitHub Release |
 | 本文 §15 | 2026-12-26：Android v1.3.3（上一首始终切上一首） |
 | 本文 §16 | 2026-12-26：C++ v1.2.0 GitHub Release（NSIS 卸载加固） |
+| `docs/CODE-SIZE-50-PLAN.md` | 2026-12-26 有效源码缩减尝试：基线、S1 结果（−348 行）；用户澄清 50% 非硬性、不改 UI |
 | `HANDOVER-2026-12-26.md` | 2026-12-26 当前交接（先读；含 20,819 已查清与 .bilimusic 恢复） |
 | `cpp/docs/HANDOVER-AI.md` | C++ 细节（架构 / 接口 / 根因记录） |
 | `cpp/docs/ROADMAP.md` | 早期功能规划 |

@@ -195,10 +195,10 @@ bool runCaptureSession() {
         }
         if (comInitialized) CoUninitialize();
     };
+    auto fail = [&]() { cleanup(); return false; };
 
     if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) {
-        cleanup();
-        return false;
+        return fail();
     }
     comInitialized = true;
 
@@ -206,8 +206,7 @@ bool runCaptureSession() {
                                 kIidMmDeviceEnumerator, (void**)&enumerator)) ||
         enumerator == nullptr) {
         AppLog::warn("AudioSpectrum", "无法创建 MMDeviceEnumerator，频谱不可用");
-        cleanup();
-        return false;
+        return fail();
     }
     // 优先采集 App 自己的输出设备；没有指定（或设备已不存在）才回退系统默认。
     const std::wstring preferred = preferredDeviceId();
@@ -220,31 +219,26 @@ bool runCaptureSession() {
     if (device == nullptr &&
         (FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device)) ||
          device == nullptr)) {
-        cleanup();
-        return false;
+        return fail();
     }
     if (FAILED(device->Activate(kIidAudioClient, CLSCTX_ALL, nullptr, (void**)&audioClient)) ||
         audioClient == nullptr) {
-        cleanup();
-        return false;
+        return fail();
     }
     if (FAILED(audioClient->GetMixFormat(&mixFormat)) || mixFormat == nullptr) {
-        cleanup();
-        return false;
+        return fail();
     }
     const int channels = (int)mixFormat->nChannels;
     const int sampleRate = (int)mixFormat->nSamplesPerSec;
     const int bits = (int)mixFormat->wBitsPerSample;
     if (channels <= 0 || sampleRate <= 0) {
-        cleanup();
-        return false;
+        return fail();
     }
     const bool isFloat = bits == 32;
     const bool isInt16 = bits == 16;
     if (!isFloat && !isInt16) {
         AppLog::info("AudioSpectrum", "不支持的采样格式 bits=" + std::to_string(bits));
-        cleanup();
-        return false;
+        return fail();
     }
     const int bytesPerSample = bits / 8;
     const int frameBytes = bytesPerSample * channels;
@@ -252,17 +246,14 @@ bool runCaptureSession() {
     if (FAILED(audioClient->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
                                        10000000LL, 0, mixFormat, nullptr))) {
         AppLog::warn("AudioSpectrum", "loopback 初始化失败");
-        cleanup();
-        return false;
+        return fail();
     }
     if (FAILED(audioClient->GetService(kIidAudioCaptureClient, (void**)&captureClient)) ||
         captureClient == nullptr) {
-        cleanup();
-        return false;
+        return fail();
     }
     if (FAILED(audioClient->Start())) {
-        cleanup();
-        return false;
+        return fail();
     }
     // 记住当前绑定的设备，用于检测切换
     const std::wstring currentDeviceId = effectiveDeviceId(enumerator);
