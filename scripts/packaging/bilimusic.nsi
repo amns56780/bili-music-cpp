@@ -91,6 +91,56 @@ UninstallIcon "${ICON}"
 
 !insertmacro MUI_LANGUAGE "SimpChinese"
 
+; 覆盖安装保护：旧版还在运行时（包括缩小到托盘）会锁住 $INSTDIR\bilimusic.exe，
+; 直接 File 覆盖会弹“无法打开要写入的文件”。安装向导开始前检测并提示关闭旧实例。
+Function .onInit
+  ; 不用 cmd /C 管道：cmd 遇到第一个引号会剥引号，之前实测会返回 1、永远判未运行。
+  ; 直接 ExecToStack tasklist 输出，再用内置 StrCpy 搜索 bilimusic.exe（不依赖提示语/编码）。
+  nsExec::ExecToStack '"$SYSDIR\tasklist.exe" /FI "IMAGENAME eq bilimusic.exe" /NH'
+  Pop $0
+  Pop $2
+  StrCpy $3 0
+  StrLen $4 $2
+initSearch:
+  IntCmp $3 $4 initCheckDone
+  StrCpy $5 $2 13 $3
+  StrCmp $5 "bilimusic.exe" initDetected
+  IntOp $3 $3 + 1
+  Goto initSearch
+initDetected:
+  IfSilent closeOldSilently
+  MessageBox MB_YESNO|MB_ICONEXCLAMATION|MB_DEFBUTTON1 "检测到 bilimusic 正在运行。$\r$\n$\r$\n覆盖安装前需要关闭旧版（会停止当前播放，不会改歌单/设置）。$\r$\n是否关闭旧版并继续安装？$\r$\n$\r$\n选「否」将退出安装，不会改任何文件。" IDYES closeOld IDNO initCancel
+initCancel:
+  Abort "安装已取消：请先退出 bilimusic，再重新运行安装包。"
+closeOldSilently:
+closeOld:
+  nsExec::Exec '"$SYSDIR\taskkill.exe" /F /T /IM bilimusic.exe'
+  Pop $0
+  Sleep 300
+  StrCpy $1 0
+initWaitLoop:
+  IntOp $1 $1 + 1
+  nsExec::ExecToStack '"$SYSDIR\tasklist.exe" /FI "IMAGENAME eq bilimusic.exe" /NH'
+  Pop $0
+  Pop $2
+  StrCpy $3 0
+  StrLen $4 $2
+initSearchRunning:
+  IntCmp $3 $4 initCheckDone
+  StrCpy $5 $2 13 $3
+  StrCmp $5 "bilimusic.exe" initStillRunning
+  IntOp $3 $3 + 1
+  Goto initSearchRunning
+initStillRunning:
+  IntCmp $1 15 initCloseFailed
+  Sleep 200
+  Goto initWaitLoop
+initCloseFailed:
+  MessageBox MB_OK|MB_ICONSTOP "无法关闭正在运行的 bilimusic。$\r$\n请先在任务栏托盘退出它，再重新运行安装包。"
+  Abort
+initCheckDone:
+FunctionEnd
+
 Section "bilimusic（必需）" SEC_MAIN
   SectionIn RO
   SetOutPath "$INSTDIR"
