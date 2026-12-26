@@ -1,6 +1,6 @@
 # bilimusic · C++ 桌面版 —— AI 交接文档
 
-> 生成时间：2026-11-08 ｜ 当前版本：**v1.2.0**
+> 生成时间：2026-11-08 ｜ 当前版本：**v1.2.1**
 > 交接范围：F:/BiliMusic 下的 cpp/（主用，本机日常播放器）与 source/（Kotlin/Compose 桌面 + Android，参考实现）
 > **长期总纲（项目结构 / 约定 / 发布流程 / 历史 / 待办）：`docs/PROJECT-MASTER.md`；新 agent 入口：`AGENTS.md`**
 > 姊妹文档：source/HANDOVER.md（Kotlin/Android 旧稿 2026-11-05，部分已过时，以 PROJECT-MASTER 为准）
@@ -434,3 +434,11 @@ sourceType 语义：FAV（收藏夹）/ TOVIEW（稍后再看）/ UPLOAD（UP主
 - 背景：HiBit Uninstaller 4.0.10 的「剩余项清理」按名字误删了旧开发目录、Documents 旧备份、`.bilimusic` 等 20,819 项（细节见 `docs/HANDOVER-2026-12-26.md` §6）。
 - 改动仅 `scripts/packaging/bilimusic.nsi` 的卸载段：任务栏 `bilimusic.lnk` 精确删除；删数据的询问默认改「否（保留）」（`MB_DEFBUTTON2`）；卸载确认页加防 HiBit 提醒；写临时 bat 前先清 `$TEMP\bilimusic-uninstall.bat`。未碰 MuiCache / AppListBackup / CloudStore / FeatureUsage 等共享项。
 - 未改播放器代码；版本 1.1.9 → 1.2.0（逢十进一）。`build/bilimusic.exe` 1.2.0.0；setup 33,752,298 B sha256 `15E20513…AF51`；portable 63,703,219 B sha256 `2C8B8A6D…67FE`。
+---
+
+## 16. 2026-12-26 C++ v1.2.1：覆盖安装保护 + 有效源码缩减
+
+- **覆盖安装**：`bilimusic.nsi` 的 `.onInit` 检测 `bilimusic.exe` 是否运行；运行则 MessageBox「检测到 bilimusic 正在运行」→ 确认后 `taskkill /F /T` → 等最多约 3 秒退出 → 继续安装；选否 Abort；静默 `/S` 自动关闭旧版。
+- **根因与修法**：v24 用 `nsExec::Exec 'cmd.exe /C "$SYSDIR\tasklist.exe" ... | find.exe ...'`，cmd 的引号规则使返回码为 1，检测永不命中；v25 改 `nsExec::ExecToStack '"$SYSDIR\tasklist.exe" /FI "IMAGENAME eq bilimusic.exe" /NH'` + NSIS 内置 `StrCpy` 循环搜索 `bilimusic.exe`（NSIS 探针 rc=0 命中），并在真实旧版运行时验证：提示 → 关闭 → 37% 安装 → 完成。
+- **有效源码缩减**：11,779 → 11,129（−650，−5.52%）；改动 util/net/data/bili/media/Components；不改界面与外部行为；Android 未改；详见 `docs/CODE-SIZE-50-PLAN.md`。
+- 版本 1.2.0 → 1.2.1。

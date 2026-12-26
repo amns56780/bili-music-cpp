@@ -1,4 +1,4 @@
-# bilimusic · C++ 桌面版 v1.2.0
+# bilimusic · C++ 桌面版 v1.2.1
 
 > 这是 [bilimusic](https://github.com/amns56780/bili-music) 桌面端的 **C++ 重写版**，目前是本机日常使用的版本。
 > 原来的 Kotlin / Compose 版本继续维护、不受影响；这里是并行的原生实现，两者共用同一份用户数据。
@@ -11,7 +11,7 @@
 
 ## 当前状态
 
-**M1–M5 全部完成，版本 v1.2.0，可日常使用。**
+**M1–M5 全部完成，版本 v1.2.1，可日常使用。**
 
 > 接手这个项目请先读 **[docs/HANDOVER-AI.md](docs/HANDOVER-AI.md)** —— 环境 / 发版流程 / 架构地图 / 六个已修 bug 的根因 / 红线清单 / 调试手册全在里面。
 > 项目根目录已迁到 **F:/BiliMusic**（2026-11-08），搬家与清理记录见 [../MIGRATION-2026-11-08.md](../MIGRATION-2026-11-08.md)。
@@ -75,6 +75,13 @@
 
 `major.minor.patch`，**逢十进一**：patch 走到 9 之后进位到 minor（`1.1.9 → 1.2.0`），minor 到 9 之后进位到 major。
 单一来源是 `CMakeLists.txt` 里的 `project(bilimusic_cpp VERSION x.y.z)`，安装包、exe 资源、关于页都从它取值。
+
+## v1.2.1 新增（覆盖安装修复 / 代码缩减）
+
+- **修复覆盖安装**：安装器启动时检测 `bilimusic.exe` 是否在运行；若在运行，弹窗询问是否关闭旧版并继续安装。选「是」会关闭旧进程后自动覆盖；选「否」中止，不会改文件。修复旧版运行时因 `D:\bilimusic\bilimusic.exe` 被占用而报「无法打开要写入的文件」。
+- 检测改用 `nsExec::ExecToStack tasklist` 的输出 + NSIS `StrCpy` 搜索（避免 `cmd /C` 的引号解析 bug）；静默安装自动关闭旧实例。
+- **有效源码缩减**：C++ 11,779 → 11,129（−650，−5.52%）；去重 util/net/data/bili/media/Components 的样板逻辑，不改界面与外部行为；Android 未改。详见 `docs/CODE-SIZE-50-PLAN.md`。
+- 版本号 `1.2.0 → 1.2.1`。
 
 ## v1.2.0 新增（卸载残留防误删加固）
 
