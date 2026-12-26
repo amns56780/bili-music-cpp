@@ -1,5 +1,6 @@
 # cpp/ · C++ 桌面版 · Agent 入口
 
+- **最新交接（2026-12-26）**：`docs/HANDOVER-2026-12-26.md`（当前状态 / 待办 / 20,819 项卸载残留调查）
 - 长期总纲（整个项目）：`docs/PROJECT-MASTER.md`
 - C++ 详细交接：`docs/HANDOVER-AI.md`
 - 版本唯一来源：`CMakeLists.txt` 的 `project(bilimusic_cpp VERSION …)`（当前 1.1.9）
