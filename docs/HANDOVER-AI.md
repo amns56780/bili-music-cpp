@@ -1,6 +1,6 @@
 # bilimusic · C++ 桌面版 —— AI 交接文档
 
-> 生成时间：2026-11-08 ｜ 当前版本：**v1.2.1**
+> 生成时间：2026-11-08 ｜ 当前版本：**v1.2.2**
 > 交接范围：F:/BiliMusic 下的 cpp/（主用，本机日常播放器）与 source/（Kotlin/Compose 桌面 + Android，参考实现）
 > **长期总纲（项目结构 / 约定 / 发布流程 / 历史 / 待办）：`docs/PROJECT-MASTER.md`；新 agent 入口：`AGENTS.md`**
 > 姊妹文档：source/HANDOVER.md（Kotlin/Android 旧稿 2026-11-05，部分已过时，以 PROJECT-MASTER 为准）
@@ -238,7 +238,7 @@ LibraryStore::save() 写 C:/Users/amns2333/.bilimusic/playlists.json，**与 Jav
 | settings.json | 键：audio.full_cache、audio.network_cache、audio.outputDevice、audio_quality、cookie_blob、desktop.playmode、desktop.selectedPlaylist、desktop.volume、ui.sidebar_actions_expanded、ui.sidebar_collapsed、window.geometry（cookie_blob 是登录态，**别外传**） |
 | cache/ | 整首缓存 bvid_quality.m4s + 标记 .cache-v2-complete |
 | covers/ | 歌单封面本地图片 |
-| cpp-app.log | C++ 版日志（中文，按行追加） |
+| cpp-app.log | C++ 版日志（中文，实时按行追加；1 MiB 自动轮转，共 10 个文件） |
 | app.log | Java 版日志（历史） |
 | playlists.json.bak-* | 历次备份（保留最近一份即可） |
 
@@ -442,3 +442,12 @@ sourceType 语义：FAV（收藏夹）/ TOVIEW（稍后再看）/ UPLOAD（UP主
 - **根因与修法**：v24 用 `nsExec::Exec 'cmd.exe /C "$SYSDIR\tasklist.exe" ... | find.exe ...'`，cmd 的引号规则使返回码为 1，检测永不命中；v25 改 `nsExec::ExecToStack '"$SYSDIR\tasklist.exe" /FI "IMAGENAME eq bilimusic.exe" /NH'` + NSIS 内置 `StrCpy` 循环搜索 `bilimusic.exe`（NSIS 探针 rc=0 命中），并在真实旧版运行时验证：提示 → 关闭 → 37% 安装 → 完成。
 - **有效源码缩减**：11,779 → 11,129（−650，−5.52%）；改动 util/net/data/bili/media/Components；不改界面与外部行为；Android 未改；详见 `docs/CODE-SIZE-50-PLAN.md`。
 - 版本 1.2.0 → 1.2.1。
+---
+
+## 17. 2026-12-29 C++ v1.2.2：实时轮转日志
+
+- `AppLog`：保留 info/warn/error 接口；`std::mutex` 串行化，每条用 `WriteFile(FILE_APPEND_DATA)` 立即写盘；仍是 `~/.bilimusic/cpp-app.log` 与中文按行格式。
+- 轮转：每文件 1 MiB，共 10 个（当前 `cpp-app.log` + `cpp-app.1.log`…`cpp-app.9.log`），最旧自动淘汰，稳态约 10 MiB；单条超过 1 MiB 会截断。
+- 首次升级的 27.6 MB 旧日志保留尾部约 1 MiB 的完整行，随后轮为 `cpp-app.1.log`。
+- 设置页新增「打开日志目录」按钮及“日志实时写入 · 10 个文件 × 1 MiB 自动轮转”说明。
+- 版本 1.2.1 → 1.2.2；Android 未改。

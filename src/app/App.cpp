@@ -3720,6 +3720,9 @@ void App::drawM3Dialogs() {
             ImGui::CloseCurrentPopup();
             cacheSettingsDialogRequested_ = true;
         }
+        if (ImGui::Button("打开日志目录", ImVec2(150.0f, 32.0f))) openDataFolder();
+        ImGui::SameLine();
+        ImGui::TextDisabled("日志实时写入 · 10 个文件 × 1 MiB 自动轮转");
         ImGui::Spacing();
         ImGui::Separator();
         ImGui::Spacing();
