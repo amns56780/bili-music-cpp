@@ -69,7 +69,7 @@ UninstallIcon "${ICON}"
 !define MUI_WELCOMEFINISHPAGE_BITMAP "${BITMAPDIR}\installer-welcome.bmp"
 !define MUI_UNWELCOMEFINISHPAGE_BITMAP "${BITMAPDIR}\installer-welcome.bmp"
 !define MUI_WELCOMEPAGE_TITLE "欢迎安装 ${APPNAME} ${APPVERSION}"
-!define MUI_WELCOMEPAGE_TEXT "这是一个原生 C++ 的 Bilibili 音乐播放器。$\r$\n$\r$\n安装包已内置 VLC 播放内核，无需另外安装 VLC；歌单与登录信息与 Java 版共用 %USERPROFILE%\.bilimusic。$\r$\n$\r$\n点击「下一步」继续。"
+!define MUI_WELCOMEPAGE_TEXT "这是一个原生 C++ 的 Bilibili 音乐播放器。$\r$\n$\r$\n安装包已内置 VLC 播放内核，无需另外安装 VLC；歌单与登录信息与 Java 版共用 %USERPROFILE%\.bilimusic。$\r$\n$\r$\n安装包还附带 VB-Audio 的 VB-CABLE 虚拟声卡（捐赠制软件，www.vb-cable.com），用于 BiliMusic 内置的「游戏内放歌」；驱动不会自动安装，会在你在 BiliMusic 里确认后启动其官方安装程序，并需要管理员授权与重启。$\r$\n$\r$\n点击「下一步」继续。"
 !define MUI_DIRECTORYPAGE_TEXT_TOP "请选择 ${APPNAME} 的安装位置。$\r$\n默认安装到当前用户目录，不需要管理员权限。"
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${APPEXE}"
 !define MUI_FINISHPAGE_RUN_TEXT "启动 ${APPNAME}"
@@ -77,7 +77,7 @@ UninstallIcon "${ICON}"
 !define MUI_FINISHPAGE_LINK_LOCATION "${APPURL}"
 !define MUI_FINISHPAGE_NOREBOOTSUPPORT
 !define MUI_UNFINISHPAGE_NOAUTOCLOSE
-!define MUI_UNCONFIRMPAGE_TEXT_TOP "卸载 bilimusic 会删除程序、快捷方式与卸载项。$\r$\n$\r$\n歌单与登录信息（$PROFILE\.bilimusic）默认保留，下一步会询问。$\r$\n$\r$\n请不要用 HiBit 等第三方工具清理本程序的「剩余项」：它会按名字误删旧开发目录、旧备份与用户数据。"
+!define MUI_UNCONFIRMPAGE_TEXT_TOP "卸载 bilimusic 会删除程序、快捷方式与卸载项。$\r$\n$\r$\n歌单与登录信息（$PROFILE\.bilimusic）默认保留，下一步会询问。$\r$\n$\r$\nVB-CABLE 虚拟声卡是 VB-Audio 的共享驱动，本卸载程序不会自动卸载它；如不再需要，请按其官方说明运行 gamevoice\vbcable\VBCABLE_Setup_x64.exe（管理员，卸载后重启）。$\r$\n$\r$\n请不要用 HiBit 等第三方工具清理本程序的「剩余项」：它会按名字误删旧开发目录、旧备份与用户数据。"
 
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY

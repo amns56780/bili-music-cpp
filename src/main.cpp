@@ -23,10 +23,13 @@
 #include "app/App.h"
 #include "bili/BiliService.h"
 #include "media/AppVolume.h"
+#include "media/GameVoice.h"
 #include "media/VlcEngine.h"
 #include "platform/SystemTray.h"
 #include "ui/AppIcon.h"
 #include "ui/ImageCache.h"
+#include "ui/MenuBlur.h"
+#include "ui/WeWallpaper.h"
 #include "ui/WindowFrame.h"
 
 namespace {
@@ -140,6 +143,15 @@ int runPauseTest(const std::string& mode, const std::string& target) {
 int main(int argc, char** argv) {
     // 让任务栏把窗口归到 bilimusic 而不是 python/exe 的默认组，图标才会用我们的 exe 图标
     SetCurrentProcessExplicitAppUserModelID(L"amns56780.bilimusic");
+    // 提权辅助模式：把 VB-CABLE 虚拟麦克风改名后立即退出（由 BiliMusic 主界面用管理员权限启动）。
+    if (argc > 1 && std::string(argv[1]) == "--rename-virtual-mic") {
+        std::string error;
+        const bool ok = media::GameVoiceEngine::renameVirtualCableCapture(L"BILIMUSIC", &error);
+        if (!ok) {
+            OutputDebugStringA(("rename virtual mic failed: " + error + "\n").c_str());
+        }
+        return ok ? 0 : 2;
+    }
     if (argc > 2 && (std::string(argv[1]) == "--test-pause" ||
                      std::string(argv[1]) == "--test-pause-online")) {
         return runPauseTest(argv[1], argv[2]);
@@ -314,15 +326,18 @@ int main(int argc, char** argv) {
             }
             break;
         }
-        if (IsWindowVisible(nativeWindow) == FALSE) {
+        if (IsWindowVisible(nativeWindow) == FALSE || glfwGetWindowAttrib(window, GLFW_ICONIFIED) != 0) {
+            Ui::WeWallpaperSetSuspended(true);
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
             continue;
         }
+        Ui::WeWallpaperSetSuspended(false);
 
         ImGui_ImplOpenGL3_NewFrame();
         ImGui_ImplGlfw_NewFrame();
         ImGui::NewFrame();
 
+        Ui::MenuBlurBeginFrame();
         Ui::PumpImageCache();
         app.draw();
 
@@ -330,10 +345,13 @@ int main(int argc, char** argv) {
         int width = 0;
         int height = 0;
         glfwGetFramebufferSize(window, &width, &height);
-        glViewport(0, 0, width, height);
-        glClearColor(0.039f, 0.039f, 0.047f, 1.0f);
-        glClear(GL_COLOR_BUFFER_BIT);
-        ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+        // 界面先渲染到离屏纹理；有二级菜单/弹窗打开时，菜单外模糊压暗、菜单内保持清晰。
+        if (!Ui::MenuBlurRender(window, ImGui::GetDrawData())) {
+            glViewport(0, 0, width, height);
+            glClearColor(0.039f, 0.039f, 0.047f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+        }
         glfwSwapBuffers(window);
     }
 
@@ -343,6 +361,7 @@ int main(int argc, char** argv) {
     ImGui_ImplOpenGL3_Shutdown();
     ImGui_ImplGlfw_Shutdown();
     ImGui::DestroyContext();
+    Ui::MenuBlurShutdown();
     glfwDestroyWindow(window);
     glfwTerminate();
     return 0;

@@ -131,7 +131,7 @@ void InitStyle() {
     style.WindowRounding = 0.0f;
     style.ChildRounding = 0.0f;
     style.FrameRounding = 6.0f;
-    style.PopupRounding = 8.0f;
+    style.PopupRounding = 12.0f;
     style.GrabRounding = 6.0f;
     style.ScrollbarRounding = 6.0f;
     style.WindowPadding = ImVec2(0, 0);
@@ -150,11 +150,13 @@ void InitStyle() {
     colors[ImGuiCol_ChildBg] = ImVec4(0, 0, 0, 0);
     colors[ImGuiCol_PopupBg] = Vec4(Colors::Dialog);
     colors[ImGuiCol_Border] = Vec4(Colors::Divider);
-    colors[ImGuiCol_FrameBg] = Vec4(Colors::Active);
+    colors[ImGuiCol_FrameBg] = Vec4(Colors::TagBg);
     colors[ImGuiCol_FrameBgHovered] = Vec4(Colors::Hover);
     colors[ImGuiCol_FrameBgActive] = Vec4(Colors::Active);
-    colors[ImGuiCol_TitleBg] = Vec4(Colors::BgTitleBar);
-    colors[ImGuiCol_TitleBgActive] = Vec4(Colors::BgTitleBar);
+    // 弹窗标题栏跟随玻璃底（主窗口标题栏是自绘的，不用这两个色）。
+    colors[ImGuiCol_TitleBg] = ImVec4(0, 0, 0, 0);
+    colors[ImGuiCol_TitleBgActive] = ImVec4(0, 0, 0, 0);
+    colors[ImGuiCol_TitleBgCollapsed] = ImVec4(0, 0, 0, 0);
     colors[ImGuiCol_MenuBarBg] = Vec4(Colors::BgTitleBar);
     colors[ImGuiCol_ScrollbarBg] = ImVec4(0, 0, 0, 0);
     colors[ImGuiCol_ScrollbarGrab] = Vec4(Colors::Active);
@@ -163,13 +165,17 @@ void InitStyle() {
     colors[ImGuiCol_Button] = Vec4(Colors::Hover);
     colors[ImGuiCol_ButtonHovered] = Vec4(Colors::Active);
     colors[ImGuiCol_ButtonActive] = Vec4(Colors::Active);
-    colors[ImGuiCol_Header] = Vec4(Colors::Hover);
-    colors[ImGuiCol_HeaderHovered] = Vec4(Colors::Active);
-    colors[ImGuiCol_HeaderActive] = Vec4(Colors::Active);
+    // 菜单/列表里的选中项用品牌红浅底，悬停也用红色系，不再出现灰色高亮块。
+    colors[ImGuiCol_Header] = Vec4(Colors::BrandSoft);
+    colors[ImGuiCol_HeaderHovered] = Vec4(Colors::BrandSoftHover);
+    colors[ImGuiCol_HeaderActive] = Vec4(Colors::BrandSoftHover);
     colors[ImGuiCol_Separator] = Vec4(Colors::Divider);
     colors[ImGuiCol_SeparatorHovered] = Vec4(Colors::Brand);
     colors[ImGuiCol_SeparatorActive] = Vec4(Colors::Brand);
     colors[ImGuiCol_TextSelectedBg] = ImVec4(0.93f, 0.25f, 0.25f, 0.35f);
+    // ImGui 1.93 的暗色主题默认把模态压暗设成浅灰白 (0.80,0.80,0.80,0.35)，真正打开模态弹窗时会把整屏洗白；
+    // 改为深色轻微压暗（背景模糊由 MenuBlur 负责），MenuBlur 不可用时也能保持正常的深色层级。
+    colors[ImGuiCol_ModalWindowDimBg] = ImVec4(0.0f, 0.0f, 0.0f, 0.40f);
 }
 
 }  // namespace Ui

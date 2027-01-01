@@ -456,6 +456,19 @@ bool LibraryStore::setSongCover(int64_t songId, const std::string& coverUrl) {
     return true;
 }
 
+int LibraryStore::setSongDurations(const std::vector<std::pair<int64_t, int64_t>>& updates) {
+    int changed = 0;
+    for (const auto& update : updates) {
+        if (update.second <= 0) continue;
+        StoredSong* song = findById(songs_, update.first);
+        if (song == nullptr || song->localPath.empty() || song->durationMs == update.second) continue;
+        song->durationMs = update.second;
+        ++changed;
+    }
+    if (changed > 0) save(nullptr);
+    return changed;
+}
+
 bool LibraryStore::setPlaylistCover(int64_t id, const std::string& coverUrl, const std::string& coverPath) {
     StoredPlaylist* playlist = findById(playlists_, id);
     if (playlist == nullptr) return false;

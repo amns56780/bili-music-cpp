@@ -1,6 +1,6 @@
 # bilimusic · C++ 桌面版 —— AI 交接文档
 
-> 生成时间：2026-11-08 ｜ 当前版本：**v1.2.2**
+> 生成时间：2026-11-08 ｜ 当前版本：**v1.3.0**
 > 交接范围：F:/BiliMusic 下的 cpp/（主用，本机日常播放器）与 source/（Kotlin/Compose 桌面 + Android，参考实现）
 > **长期总纲（项目结构 / 约定 / 发布流程 / 历史 / 待办）：`docs/PROJECT-MASTER.md`；新 agent 入口：`AGENTS.md`**
 > 姊妹文档：source/HANDOVER.md（Kotlin/Android 旧稿 2026-11-05，部分已过时，以 PROJECT-MASTER 为准）
@@ -451,3 +451,15 @@ sourceType 语义：FAV（收藏夹）/ TOVIEW（稍后再看）/ UPLOAD（UP主
 - 首次升级的 27.6 MB 旧日志保留尾部约 1 MiB 的完整行，随后轮为 `cpp-app.1.log`。
 - 设置页新增「打开日志目录」按钮及“日志实时写入 · 10 个文件 × 1 MiB 自动轮转”说明。
 - 版本 1.2.1 → 1.2.2；Android 未改。
+
+---
+
+## 18. 2027-01-02 C++ v1.3.0：Aurora Glass 界面、沉浸式完善、本机 WE 视频壁纸
+
+- **侧栏平铺工具条**：Sidebar.cpp 底部改为 4×2 常驻入口（正在播放/本地音乐/输出设备/游戏放歌/背景/播放缓存/导入歌单/设置）；Sidebar.h 新增 openBackgroundPanel；App 接入 drawBackgroundPanel 玻璃面板（六种背景 + 频谱开关）。
+- **玻璃二级菜单**：新增 MenuBlur.cpp/.h 对 ImGui drawData 做 main/popup 双层 FBO 合成——只有真正的 Popup 窗口（不含 Tooltip）触发景深；main 两遍分离高斯模糊 + 压暗，popup 层保持清晰并透出模糊背景，SDF 外侧投影；有真弹窗时 Tooltip 跟随 popup 层。Theme.h Dialog 改为半透明玻璃 (0x12,0x14,0x1C,156)。
+- **修复模态泛白**：ImGui 1.93 StyleColorsDark 默认把 ImGuiCol_ModalWindowDimBg 设为浅灰白 (0.80,0.80,0.80,0.35)，Ui::InitStyle 统一覆盖为黑色 (0,0,0,0.40)。
+- **沉浸式**：5 秒无操作渐隐；左侧播放器常驻并在顶部栏隐去后 0.65 秒缓慢居中（回位 0.45 秒）；顶部栏/右侧舞台独立透明度，播放器居中时舞台让位；顶部齿轮「沉浸设置」（ui.immersive_keep_right 保留右侧卡片、ui.immersive_no_center 空闲时不居中，均默认关）；音量区滚轮调节并持久化；喇叭/音量条/百分比对齐；删除封面后两个取色圆圈；快捷键弹窗守卫改用 AnyPopup 查询。
+- **背景与清晰度**：WeWallpaper.* 本机 WE 壁纸扫描（视频 28 / 场景 100 / 网页 15 / 预设 7，共 150）；libVLC vmem 视频背景静音循环，显示尺寸联动 1280×800 / 1600×900 / 1920×1080 三档上限并重启解码；WebSceneWallpaper.* 为环境变量 BILIMUSIC_WE_SCENE_PROTO 开启的 WebView2 + WebWallGL Scene 原型（原型依赖只复制到 build，不进安装包/设置）。
+- **同批功能**：本地音质胶囊、本地音乐扫描、单曲剪贴板识别、倍速/保持音调、整首缓存/下载、游戏内放歌（VB-CABLE 官方包随安装包分发）、歌单导入（收藏夹/UP主/合集/链接/分享码）、拖动排序与撤销等。
+- 版本 1.2.2 → 1.3.0；发版产物 build/dist/bilimusic-cpp-setup.exe 与 bilimusic-cpp-portable-win64.zip。

@@ -60,7 +60,10 @@ bool DrawTitleBar(GLFWwindow* window, bool maximized, bool sidebarCollapsed) {
     const ImVec2 origin = ImGui::GetCursorScreenPos();
     const float width = ImGui::GetContentRegionAvail().x;
     ImDrawList* draw = ImGui::GetWindowDrawList();
-    draw->AddRectFilled(origin, ImVec2(origin.x + width, origin.y + height), Colors::BgTitleBar);
+    // 半透明标题栏：主界面背景（封面氛围 / 壁纸 / 图片）能透出来，同时保证右上角窗口按钮可读。
+    draw->AddRectFilled(origin, ImVec2(origin.x + width, origin.y + height), IM_COL32(0x0C, 0x0C, 0x0E, 0x96));
+    draw->AddLine(ImVec2(origin.x, origin.y + height - 1.0f), ImVec2(origin.x + width, origin.y + height - 1.0f),
+                  IM_COL32(255, 255, 255, 16), 1.0f);
 
     // 最左侧：折叠/展开侧栏按钮
     bool sidebarToggleClicked = false;

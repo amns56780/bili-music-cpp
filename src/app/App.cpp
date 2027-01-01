@@ -30,6 +30,7 @@
 #include <shellapi.h>
 #include <shlobj.h>
 
+#include "media/AudioFileInfo.h"
 #include "media/AudioSpectrum.h"
 #include "net/HttpClient.h"
 #include "ui/Components.h"
@@ -39,8 +40,11 @@
 #include "ui/Sidebar.h"
 #include "ui/Theme.h"
 #include "ui/TitleBar.h"
+#include "ui/WeWallpaper.h"
+#include "ui/WebSceneWallpaper.h"
 #include "ui/WindowFrame.h"
 #include "util/AppLog.h"
+#include "util/ClipboardLink.h"
 #include "util/ShareLink.h"
 
 namespace {
@@ -166,7 +170,7 @@ void removePlaybackCacheFiles() {
     FindClose(handle);
 }
 
-std::wstring chooseImageFileW() {
+std::wstring chooseImageFileW(const wchar_t* title = L"选择歌单封面图片") {
     wchar_t fileBuffer[32768] = {};
     OPENFILENAMEW dialog{};
     dialog.lStructSize = sizeof(dialog);
@@ -174,7 +178,7 @@ std::wstring chooseImageFileW() {
     dialog.lpstrFile = fileBuffer;
     dialog.nMaxFile = (DWORD)(sizeof(fileBuffer) / sizeof(wchar_t));
     dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-    dialog.lpstrTitle = L"选择歌单封面图片";
+    dialog.lpstrTitle = title;
     if (GetOpenFileNameW(&dialog) == FALSE) return {};
     return fileBuffer;
 }
@@ -316,6 +320,29 @@ std::string formatModeName(int mode) {
 
 }  // namespace
 
+namespace {
+
+// 单曲（播放条/沉浸页）封面只跟随这首歌本身：优先歌曲封面；本地文件没有内嵌封面时
+// 保持空串让 CoverTextureFor 显示默认占位；在线歌曲缺封面时用“所属歌单”封面兜底，
+// 而不是拿左侧当前选中的歌单封面顶替（切歌单不该改变正在播放的单曲封面）。
+void fillSingleCover(const StoredSong* song, const std::vector<StoredPlaylist>& playlists,
+                     std::string* coverUrl, std::string* coverPath) {
+    if (song == nullptr) return;
+    if (!song->coverUrl.empty()) {
+        *coverUrl = song->coverUrl;
+        return;
+    }
+    if (!song->localPath.empty()) return;
+    for (const StoredPlaylist& playlist : playlists) {
+        if (playlist.id != song->playlistId) continue;
+        *coverUrl = playlist.coverUrl;
+        *coverPath = playlist.coverPath;
+        return;
+    }
+}
+
+}  // namespace
+
 void App::init(GLFWwindow* window) {
     window_ = window;
     AppLog::info("App", std::string("bilimusic v") + BILIMUSIC_VERSION + " 启动");
@@ -332,6 +359,26 @@ void App::init(GLFWwindow* window) {
             } catch (const std::exception&) {
             }
         }
+    }
+
+    // 倍速（默认 1×）与保调（默认保持音调）：和 Java 版设置共用同一 settings.json。
+    {
+        const std::string savedRate = bili_.getSetting("audio.playback_rate");
+        if (!savedRate.empty()) {
+            try {
+                const float candidate = std::stof(savedRate);
+                for (float option : Ui::kPlaybackRateOptions) {
+                    if (std::fabs(option - candidate) < 0.001f) {
+                        playbackRate_ = option;
+                        break;
+                    }
+                }
+            } catch (const std::exception&) {
+            }
+        }
+        preservePitch_ = bili_.getSetting("audio.preserve_pitch") != "0";
+        engine_.setPlaybackRate(playbackRate_);
+        engine_.setPreservePitch(preservePitch_);
     }
 
     std::string engineError;
@@ -389,6 +436,37 @@ void App::init(GLFWwindow* window) {
     sidebarAnimWidth_ = sidebarCollapsed_ ? 0.0f : (float)Ui::Dimens::SidebarWidth;
     sidebarActionsExpanded_ = bili_.getSetting("ui.sidebar_actions_expanded") != "0";
     fullCacheEnabled_ = bili_.getSetting("audio.full_cache") != "0";
+    backgroundMode_ = bili_.getSetting("ui.background_mode");
+    backgroundImagePath_ = bili_.getSetting("ui.background_image");
+    weWallpaperPath_ = bili_.getSetting("ui.we_wallpaper");
+    immersiveKeepRight_ = bili_.getSetting("ui.immersive_keep_right") == "1";
+    immersiveNoCenter_ = bili_.getSetting("ui.immersive_no_center") == "1";
+    if (backgroundMode_ != "silk" && backgroundMode_ != "mist" && backgroundMode_ != "aurora" &&
+        backgroundMode_ != "wallpaper" && backgroundMode_ != "image" && backgroundMode_ != "we") {
+        backgroundMode_ = "silk";
+    }
+    if (backgroundMode_ == "we" && weWallpaperPath_.empty()) backgroundMode_ = "silk";
+    // 第二阶段原型（仅环境变量开启，不影响正式场景/网页壁纸行为）：
+    // BILIMUSIC_WE_SCENE_PROTO=<Scene 工程目录> 时启动 WebView2 + WebWallGL 抓帧背景。
+    {
+        const char* protoDir = std::getenv("BILIMUSIC_WE_SCENE_PROTO");
+        if (protoDir != nullptr && *protoDir != '\0') Ui::WebSceneProtoStart(protoDir);
+    }
+
+    // 游戏内放歌（虚拟麦克风 BILIMUSIC）设置；不自动开启，避免一启动就采集主麦
+    gameVoiceMixMic_ = bili_.getSetting("gameVoice.mixMic") == "1";
+    {
+        const std::string musicVol = bili_.getSetting("gameVoice.musicVolume");
+        if (!musicVol.empty()) {
+            try { gameVoiceMusicVolume_ = std::max(0, std::min(100, std::stoi(musicVol))); } catch (const std::exception&) {}
+        }
+        const std::string micVol = bili_.getSetting("gameVoice.micVolume");
+        if (!micVol.empty()) {
+            try { gameVoiceMicVolume_ = std::max(0, std::min(100, std::stoi(micVol))); } catch (const std::exception&) {}
+        }
+    }
+    gameVoiceMicDevice_ = bili_.getSetting("gameVoice.micDevice");
+    refreshGameVoiceState(true);
 
     // 恢复音量与窗口位置/大小（Java 版同款 key）
     const std::string savedVolume = bili_.getSetting("desktop.volume");
@@ -415,6 +493,7 @@ void App::init(GLFWwindow* window) {
     } else if (!store_.playlists().empty()) {
         selectPlaylist(store_.playlists().front().id);
     }
+    if (store_.loaded()) backfillLocalDurations();
 
     if (bili_.hasCookie()) {
         setStatus("正在验证 B 站登录态…");
@@ -450,6 +529,9 @@ void App::shutdown() {
     media::AudioSpectrum::stop();
     saveWindowState();
     engine_.shutdown();
+    gameVoice_.stop();
+    Ui::WeWallpaperShutdown();
+    Ui::WebSceneProtoShutdown();
 }
 
 void App::setStatus(const std::string& text, bool isError) {
@@ -496,7 +578,7 @@ const StoredSong* App::findSong(long long songId) const {
 
 void App::selectPlaylist(long long playlistId) {
     selectedPlaylistId_ = playlistId;
-    playingSongId_ = -1;
+    // 切歌单只换列表，不清正在播放的曲目 ID：单曲封面、曲终自动下一首、缓存切换都要它。
     // 歌单内搜索属于当前歌单：切歌单时清空，避免旧关键词把新歌单滤成空。
     playlistSearchText_.clear();
     playlistSearch_[0] = '\0';
@@ -531,6 +613,7 @@ void App::startOnlinePlayFor(long long songId, const std::string& bvid, long lon
     playingArtist_ = artist;
     pendingSongId_ = songId;
     currentIsOnline_ = true;
+    clearLocalAudioBadge();
     curBvid_ = bvid;
     curCid_ = cid;
     backupIndex_ = 0;
@@ -560,6 +643,7 @@ void App::startOnlinePlayFor(long long songId, const std::string& bvid, long lon
             } else {
                 engine_.setVolume(volume_);
                 currentIsOnline_ = false;
+                setLocalAudioBadge(fullCache, true, expectedMs);
                 pendingSongId_ = -1;
                 curStreamUrl_.clear();
                 curBackups_.clear();
@@ -634,6 +718,71 @@ void App::startOnlinePlay(const StoredSong& song) {
         return;
     }
     startOnlinePlayFor(song.id, song.bvid, song.cid, song.title, song.artist);
+}
+
+void App::autoFillLinkFromClipboard() {
+    ++linkResolveSeq_;
+    linkAutoText_.clear();
+    linkDialogHint_.clear();
+    linkDialogHintError_ = false;
+    const std::string clip = util::readClipboardText();
+    if (clip.empty()) return;
+    const util::ClipboardVideoLink link = util::extractClipboardVideoLink(clip);
+    if (!link.bvid.empty()) {
+        std::snprintf(linkInput_, sizeof(linkInput_), "%s", link.bvid.c_str());
+        linkAutoText_ = link.bvid;
+        linkDialogHint_ = "已从剪贴板识别 BV 号 " + link.bvid + "，可直接播放或添加到歌单";
+        return;
+    }
+    if (!link.shortUrl.empty()) {
+        std::snprintf(linkInput_, sizeof(linkInput_), "%s", link.shortUrl.c_str());
+        linkAutoText_ = link.shortUrl;
+        linkDialogHint_ = "已识别剪贴板里的 b23.tv 短链，正在解析 BV 号…";
+        resolveShortLink(link.shortUrl, linkResolveSeq_);
+    }
+}
+
+void App::resolveShortLink(const std::string& shortUrl, int token) {
+    std::thread([this, shortUrl, token]() {
+        AsyncEvent event;
+        event.kind = AsyncEvent::Kind::LinkResolve;
+        event.token = token;
+        std::string finalUrl;
+        std::string body;
+        std::string error;
+        if (!net::resolveRedirects(shortUrl, &finalUrl, &body, &error, 6)) {
+            event.ok = false;
+            event.message = error.empty() ? "短链无法访问" : error;
+            postAsync(std::move(event));
+            return;
+        }
+        std::string bvid = util::extractBvid(finalUrl);
+        if (bvid.empty()) bvid = util::extractBvid(body);
+        if (bvid.empty()) {
+            event.ok = false;
+            event.message = "短链没有指向 B 站视频";
+            postAsync(std::move(event));
+            return;
+        }
+        event.ok = true;
+        event.bvid = bvid;
+        event.url = finalUrl;
+        postAsync(std::move(event));
+    }).detach();
+}
+
+void App::setLocalAudioBadge(const std::wstring& path, bool cached, long long knownDurationMs) {
+    const media::LocalAudioInfo info = media::probeLocalAudioFile(path, knownDurationMs);
+    localAudioActive_ = true;
+    localAudioLabel_ = media::localAudioBadgeLabel(info);
+    localAudioTooltip_ = media::localAudioTooltip(info, cached);
+    AppLog::info("App", "本地音质识别：" + localAudioLabel_ + " | " + localAudioTooltip_);
+}
+
+void App::clearLocalAudioBadge() {
+    localAudioActive_ = false;
+    localAudioLabel_.clear();
+    localAudioTooltip_.clear();
 }
 
 void App::startPastePlay(const std::string& text) {
@@ -867,8 +1016,10 @@ void App::playSongById(long long songId) {
         std::string error;
         if (engine_.playPath(utf8ToWide(song->localPath), &error)) {
             engine_.setVolume(volume_);
+            setLocalAudioBadge(utf8ToWide(song->localPath), false, song->durationMs);
             setStatus("正在播放（本地）：" + song->title);
         } else {
+            clearLocalAudioBadge();
             setStatus("播放失败：" + error, true);
         }
         return;
@@ -1101,8 +1252,8 @@ void App::checkTrackEnd() {
     if (autoNextHandledSongId_ == playingSongId_) return;
     const bool ended = engine_.ended();
     // 兜底：有些格式 ended 状态不触发，位置停在（接近）总时长且不是用户暂停
-    const bool nearEnd = !engine_.userPaused() && !playing_ && durationMs_ > 1000.0 &&
-                         positionMs_ >= durationMs_ - 1000.0;
+    const bool nearEnd = !engine_.pcmMode() && !engine_.userPaused() && !playing_ &&
+                         durationMs_ > 1000.0 && positionMs_ >= durationMs_ - 1000.0;
     if (!ended && !nearEnd) return;
     // 定时关闭到点：本曲播完再停（Java 版默认语义），优先级高于切下一首
     if (stopAfterCurrentTrack_) {
@@ -1116,7 +1267,9 @@ void App::checkTrackEnd() {
     }
     // 提前结束：ended 了但位置离总时长还差一大截 → 多半是缓存文件被截断/损坏。
     // 删掉这份缓存，改走在线流并从当前位置续播（同一首只重试一次，避免死循环）。
-    const bool premature = ended && durationMs_ > 5000.0 && positionMs_ > 0.0 &&
+    // 游戏模式走 PCM 回调，VLC 的 get_time 在曲终时可能比音频总时长少一段预读量，
+    // 不能用“提前结束”去删缓存/重取流；曲终由 ended() 等混音器播完缓冲后再判定。
+    const bool premature = ended && !engine_.pcmMode() && durationMs_ > 5000.0 && positionMs_ > 0.0 &&
                            positionMs_ < durationMs_ - 3000.0;
     if (premature && earlyEndRetrySongId_ != playingSongId_) {
         const StoredSong* song = findSong(playingSongId_);
@@ -1281,6 +1434,15 @@ void App::refreshOutputDevices() {
 void App::applyOutputDevice(const std::string& id) {
     selectedOutputDeviceId_ = id;
     bili_.setSetting("audio.outputDevice", id);
+    // 游戏内放歌时，混音器的监听输出也要切到新设备（在 setVolumeDevice 之前启动新会话，
+    // 这样 AppVolume 重新绑定时能立即找到监听会话）。
+    if (gameVoiceEnabled_) {
+        std::string gameVoiceError;
+        if (!gameVoice_.setMonitorDevice(id, &gameVoiceError)) {
+            AppLog::warn("App", "游戏内放歌：切换监听输出失败：" + gameVoiceError);
+            setStatus("游戏内放歌监听输出切换失败：" + gameVoiceError, true);
+        }
+    }
     // 频谱（音律条）要抓 App 自己的输出设备；系统默认设备在 App 切到别的设备后是静音的。
     media::AudioSpectrum::setDevice(utf8ToWide(id));
     // 音量会话也要改绑到新设备，否则继续写旧设备的会话，新设备音量调不动。
@@ -1322,6 +1484,180 @@ void App::applyOutputDevice(const std::string& id) {
     }
     setStatus("输出设备：" + name);
     AppLog::info("App", "切换输出设备：" + name + " (" + id + ")");
+}
+
+void App::refreshGameVoiceState(bool forceProbe) {
+    const uint64_t now = GetTickCount64();
+    if (forceProbe || now - gameVoiceProbeTick_ >= 2000) {
+        gameVoiceProbeTick_ = now;
+        gameVoiceCable_ = media::GameVoiceEngine::probeVirtualCable();
+        gameVoiceMics_ = media::GameVoiceEngine::captureDevices();
+    }
+}
+
+void App::openGameVoiceDialog() {
+    refreshGameVoiceState(true);
+    gameVoiceError_.clear();
+    gameVoiceDialogRequested_ = true;
+}
+
+void App::setGameVoiceEnabled(bool enable) {
+    if (enable == gameVoiceEnabled_) return;
+    refreshGameVoiceState(true);
+    gameVoiceError_.clear();
+    if (enable && (!gameVoiceCable_.renderPresent || !gameVoiceCable_.capturePresent)) {
+        gameVoiceError_ = "未检测到 VB-CABLE 的 CABLE Input / 虚拟麦克风。请先点「安装 VB-CABLE 虚拟声卡…」并按提示重启电脑。";
+        setStatus("游戏内放歌：缺少 VB-CABLE 虚拟声卡", true);
+        return;
+    }
+    const bool hadTrack = playingSongId_ >= 0;
+    const bool wasPaused = hadTrack && !playing_;
+    const double resumeAt = hasMedia_ ? positionMs_ : -1.0;
+    std::string error;
+    if (enable) {
+        if (!gameVoice_.start(selectedOutputDeviceId_, gameVoiceMicDevice_, gameVoiceMixMic_,
+                              gameVoiceMusicVolume_, gameVoiceMicVolume_, &error)) {
+            gameVoiceError_ = "启动游戏内放歌失败：" + error;
+            setStatus(gameVoiceError_, true);
+            AppLog::warn("App", gameVoiceError_);
+            return;
+        }
+        if (!engine_.setPcmSink(&gameVoice_)) {
+            gameVoice_.stop();
+            gameVoiceError_ = "启动游戏内放歌失败：当前 VLC 内核无法切换到内置混音输出。";
+            setStatus(gameVoiceError_, true);
+            return;
+        }
+        gameVoiceEnabled_ = true;
+    } else {
+        engine_.setPcmSink(nullptr);
+        gameVoice_.stop();
+        gameVoiceEnabled_ = false;
+    }
+    pendingRestartOnPlay_ = false;
+    if (hadTrack) {
+        const bool ok = reloadCurrentMediaAt(resumeAt, wasPaused);
+        if (ok) {
+            if (resumeAt >= 0.0) positionMs_ = resumeAt;
+            playing_ = !wasPaused;
+            playbackOverrideUntil_ = GetTickCount64() + 450;
+        } else {
+            gameVoiceError_ = std::string(enable ? "游戏内放歌已开启" : "游戏内放歌已关闭") +
+                              "，但恢复当前曲目失败，请手动继续播放。";
+            setStatus(gameVoiceError_, true);
+        }
+    }
+    gameVoiceNotice_.clear();
+    if (gameVoiceError_.empty()) {
+        setStatus(enable ? "游戏内放歌已开启（虚拟麦克风 BILIMUSIC）"
+                         : "游戏内放歌已关闭，已恢复正常音频输出");
+    }
+    AppLog::info("App", enable ? "游戏内放歌已开启（虚拟麦克风 BILIMUSIC）"
+                               : "游戏内放歌已关闭，恢复正常音频输出");
+}
+
+void App::reconfigureGameVoice() {
+    if (!gameVoiceEnabled_) return;
+    const bool hadTrack = playingSongId_ >= 0;
+    const bool wasPaused = hadTrack && !playing_;
+    const double resumeAt = hasMedia_ ? positionMs_ : -1.0;
+    engine_.setPcmSink(nullptr);
+    gameVoice_.stop();
+    std::string error;
+    const bool started = gameVoice_.start(selectedOutputDeviceId_, gameVoiceMicDevice_, gameVoiceMixMic_,
+                                          gameVoiceMusicVolume_, gameVoiceMicVolume_, &error);
+    if (!started || !engine_.setPcmSink(&gameVoice_)) {
+        if (gameVoice_.running()) gameVoice_.stop();
+        gameVoiceEnabled_ = false;
+        gameVoiceError_ = "重新启动游戏内放歌失败：" + (error.empty() ? std::string("无法切换到内置混音输出") : error);
+        setStatus(gameVoiceError_, true);
+        return;
+    }
+    gameVoiceError_.clear();
+    if (hadTrack) {
+        if (!reloadCurrentMediaAt(resumeAt, wasPaused)) {
+            setStatus("重新配置游戏内放歌后恢复当前曲目失败，请手动继续播放", true);
+            return;
+        }
+        if (resumeAt >= 0.0) positionMs_ = resumeAt;
+        playing_ = !wasPaused;
+        playbackOverrideUntil_ = GetTickCount64() + 450;
+    }
+    setStatus(gameVoiceMixMic_ ? "游戏内放歌：队友将同时听到音乐和你的声音"
+                               : "游戏内放歌：队友只听到音乐");
+}
+
+void App::launchVirtualCableInstaller() {
+    wchar_t exePath[MAX_PATH * 4] = {};
+    const DWORD len = GetModuleFileNameW(nullptr, exePath, (DWORD)(sizeof(exePath) / sizeof(exePath[0])));
+    std::wstring dir;
+    if (len > 0) {
+        dir.assign(exePath, len);
+        const size_t slash = dir.find_last_of(L"\\/");
+        if (slash != std::wstring::npos) dir.resize(slash);
+    }
+    const std::wstring vendorDir = dir + L"\\gamevoice\\vbcable";
+    const std::wstring setup = vendorDir + L"\\VBCABLE_Setup_x64.exe";
+    if (GetFileAttributesW(setup.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        gameVoiceError_ = "没有找到随包的 VB-CABLE 安装程序（gamevoice\\vbcable\\VBCABLE_Setup_x64.exe）。请使用完整安装包或便携包。";
+        return;
+    }
+    const INT_PTR launched =
+        (INT_PTR)ShellExecuteW(nullptr, L"runas", setup.c_str(), nullptr, vendorDir.c_str(), SW_SHOWNORMAL);
+    if (launched <= 32) {
+        gameVoiceError_ = "启动 VB-CABLE 安装程序失败（可能取消了管理员授权）。";
+        return;
+    }
+    gameVoiceError_.clear();
+    gameVoiceNotice_ = "已启动 VB-Audio 官方 VB-CABLE 安装程序。请按提示完成安装，然后重启电脑；重启后回到这里点「刷新状态」。";
+    setStatus("已启动 VB-CABLE 安装程序（VB-Audio 官方，捐赠制）");
+    AppLog::info("App", "启动随包 VB-CABLE 官方安装程序");
+}
+
+void App::openVbCableWebsite() {
+    ShellExecuteW(nullptr, L"open", L"https://vb-audio.com/Cable/", nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+void App::renameVirtualMicToBilimusic() {
+    std::string error;
+    bool ok = media::GameVoiceEngine::renameVirtualCableCapture(L"BILIMUSIC", &error);
+    if (!ok) {
+        wchar_t exePath[MAX_PATH * 4] = {};
+        const DWORD len = GetModuleFileNameW(nullptr, exePath, (DWORD)(sizeof(exePath) / sizeof(exePath[0])));
+        std::wstring exe(exePath, len > 0 ? len : 0);
+        SHELLEXECUTEINFOW info{};
+        info.cbSize = sizeof(info);
+        info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI;
+        info.lpVerb = L"runas";
+        info.lpFile = exe.c_str();
+        info.lpParameters = L"--rename-virtual-mic";
+        info.nShow = SW_HIDE;
+        if (exe.empty() || !ShellExecuteExW(&info)) {
+            gameVoiceError_ = "设置虚拟麦克风名称需要管理员授权（可能已取消）。";
+            return;
+        }
+        if (info.hProcess != nullptr) {
+            WaitForSingleObject(info.hProcess, 15000);
+            DWORD exitCode = 1;
+            GetExitCodeProcess(info.hProcess, &exitCode);
+            CloseHandle(info.hProcess);
+            ok = exitCode == 0;
+        }
+        if (!ok) {
+            gameVoiceError_ = "虚拟麦克风改名失败（需要管理员权限，或 VB-CABLE 录音端点尚未就绪）。";
+            return;
+        }
+    }
+    refreshGameVoiceState(true);
+    gameVoiceError_.clear();
+    if (gameVoiceCable_.capturePresent &&
+        gameVoiceCable_.captureName.find("BILIMUSIC") == std::string::npos) {
+        gameVoiceNotice_ = "已写入新名称，但 Windows 还没有刷新显示；请重启 BiliMusic（必要时重启电脑）后再查看。";
+        setStatus("已尝试把虚拟麦克风改名为 BILIMUSIC，可能需要重启后生效");
+    } else if (gameVoiceCable_.capturePresent) {
+        gameVoiceNotice_ = "虚拟麦克风已命名为 BILIMUSIC（Windows 完整显示为 BILIMUSIC (VB-Audio Virtual Cable)）。请重启游戏/QQ/微信后重新选择麦克风。";
+        setStatus("虚拟麦克风已命名为 BILIMUSIC");
+    }
 }
 
 void App::openDataFolder() {
@@ -1383,12 +1719,19 @@ bool App::reloadCurrentMediaAt(double positionMs, bool resumeIfPlaying) {
     const StoredSong* song = findSong(playingSongId_);
     std::string error;
     bool reloaded = false;
+    bool reloadedLocal = false;
+    bool reloadedCache = false;
+    std::wstring cachePath;
     if (song != nullptr && !song->localPath.empty()) {
         reloaded = engine_.playPath(utf8ToWide(song->localPath), &error);
+        reloadedLocal = reloaded;
     }
     if (!reloaded) {
-        const std::wstring cachePath = playbackCacheFile(curBvid_, qualityId_);
-        if (cacheFileUsable(cachePath)) reloaded = engine_.playPath(cachePath, &error);
+        cachePath = playbackCacheFile(curBvid_, qualityId_);
+        if (cacheFileUsable(cachePath)) {
+            reloaded = engine_.playPath(cachePath, &error);
+            reloadedCache = reloaded;
+        }
     }
     if (!reloaded && !curStreamUrl_.empty()) {
         reloaded = engine_.playUrl(curStreamUrl_, kReferer, kUserAgent, &error);
@@ -1404,6 +1747,13 @@ bool App::reloadCurrentMediaAt(double positionMs, bool resumeIfPlaying) {
         return false;
     }
     engine_.setVolume(volume_);
+    if (reloadedLocal && song != nullptr) {
+        setLocalAudioBadge(utf8ToWide(song->localPath), false, song->durationMs);
+    } else if (reloadedCache) {
+        setLocalAudioBadge(cachePath, true, song != nullptr ? song->durationMs : 0);
+    } else {
+        clearLocalAudioBadge();
+    }
     if (positionMs > 1500.0) engine_.seekMs((int64_t)positionMs);
     if (resumeIfPlaying && !wasPlaying) engine_.pause();
     seekPreviewMs_ = -1.0;
@@ -1414,7 +1764,79 @@ bool App::reloadCurrentMediaAt(double positionMs, bool resumeIfPlaying) {
     return true;
 }
 
+void App::applyPlaybackRate(float rate) {
+    float chosen = 0.0f;
+    for (float option : Ui::kPlaybackRateOptions) {
+        if (std::fabs(option - rate) < 0.001f) {
+            chosen = option;
+            break;
+        }
+    }
+    if (chosen <= 0.0f) {
+        AppLog::warn("App", "忽略不支持的倍速：" + std::to_string(rate));
+        return;
+    }
+    playbackRate_ = chosen;
+    bili_.setSetting("audio.playback_rate", std::to_string(chosen));
+    const bool ok = engine_.setPlaybackRate(chosen);
+    char label[24] = {};
+    std::snprintf(label, sizeof(label), "%g×", (double)chosen);
+    if (!ok) {
+        AppLog::warn("App", std::string("VLC 设置倍速失败：") + label);
+        setStatus(std::string("倍速 ") + label + " 未能应用", true);
+        return;
+    }
+    AppLog::info("App", std::string("倍速 -> ") + label +
+                                  (preservePitch_ ? "（保持音调）" : "（随速度变调）"));
+    setStatus(std::string("倍速：") + label);
+}
+
+void App::applyPreservePitch(bool preserve) {
+    if (preserve == preservePitch_) return;
+    preservePitch_ = preserve;
+    bili_.setSetting("audio.preserve_pitch", preserve ? "1" : "0");
+    AppLog::info("App", std::string("保持音调 -> ") +
+                                  (preserve ? "开（只变速不变调）" : "关（随速度变调）"));
+    const bool hadTrack = hasMedia_ && playingSongId_ >= 0;
+    const bool wasPlaying = playing_;
+    const double resumeAt = positionMs_;
+    if (!engine_.setPreservePitch(preserve)) {
+        AppLog::warn("App", "切换保调：重建 VLC 实例失败");
+        setStatus("切换保调失败（VLC 实例重建失败）", true);
+        return;
+    }
+    if (!hadTrack || pendingRestartOnPlay_) return;
+    // setPreservePitch 重建实例后没有 player；reloadCurrentMediaAt 会重新起播。
+    // 它内部按重载前的 isPlaying() 决定是否暂停，而此刻必为 false —— 旧状态是播放时传 false，
+    // 旧状态是暂停时传 true（重载后补一次 pause，保持暂停）。
+    if (!reloadCurrentMediaAt(resumeAt, !wasPlaying)) {
+        setStatus("切换保调后恢复播放失败", true);
+        return;
+    }
+    positionMs_ = resumeAt;
+    playing_ = wasPlaying;
+    playbackOverrideUntil_ = GetTickCount64() + 450;
+    setStatus(preserve ? "已开启保持音调（只变速不变调）" : "已关闭保持音调（随速度变调）");
+}
+
 namespace {
+
+std::string backgroundModeDisplayName(const std::string& mode) {
+    if (mode == "mist") return "烟雾";
+    if (mode == "aurora") return "极光";
+    if (mode == "wallpaper") return "桌面壁纸";
+    if (mode == "image") return "本地图片";
+    if (mode == "we") return "WE 壁纸";
+    return "丝绸";
+}
+bool isBackgroundModeValid(const std::string& mode) {
+    return mode == "silk" || mode == "mist" || mode == "aurora" || mode == "wallpaper" ||
+           mode == "image" || mode == "we";
+}
+std::string asciiLowerCopy(std::string text) {
+    for (char& c : text) c = (char)std::tolower((unsigned char)c);
+    return text;
+}
 
 ImU32 fadeImColor(ImU32 color, float alpha) {
     const ImU32 a = (ImU32)(((color >> IM_COL32_A_SHIFT) & 0xFF) * alpha);
@@ -1423,14 +1845,556 @@ ImU32 fadeImColor(ImU32 color, float alpha) {
 
 }  // namespace
 
+void App::setBackgroundMode(const std::string& mode) {
+    if (!isBackgroundModeValid(mode)) return;
+    if (backgroundMode_ == mode) return;
+    backgroundMode_ = mode;
+    bili_.setSetting("ui.background_mode", mode);
+    AppLog::info("App", "背景模式：" + backgroundModeDisplayName(mode));
+}
+
+void App::pickBackgroundImage() {
+    const std::wstring path = chooseImageFileW(L"选择背景图片");
+    if (path.empty()) return;
+    backgroundImagePath_ = wideToUtf8(path);
+    bili_.setSetting("ui.background_image", backgroundImagePath_);
+    setBackgroundMode("image");
+    AppLog::info("App", "背景图片：" + backgroundImagePath_);
+}
+
+void App::openBackgroundPanel() {
+    backgroundPanelRequested_ = true;
+}
+
+void App::drawBackgroundPanel() {
+    if (backgroundPanelRequested_) {
+        ImGui::OpenPopup("背景设置");
+        backgroundPanelRequested_ = false;
+    }
+    const ImVec2 center(ImGui::GetIO().DisplaySize.x * 0.5f, ImGui::GetIO().DisplaySize.y * 0.5f);
+    // 独立玻璃样式：可在主界面与正在播放页打开
+    ImGui::PushStyleColor(ImGuiCol_Text, Ui::Vec4(Ui::Colors::Text));
+    ImGui::PushStyleColor(ImGuiCol_TextDisabled, Ui::Vec4(Ui::Colors::Text2));
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, Ui::Vec4(Ui::Colors::Dialog));
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, Ui::Vec4(Ui::Colors::Dialog));
+    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1.0f, 1.0f, 1.0f, 0.20f));
+    ImGui::PushStyleColor(ImGuiCol_FrameBg, Ui::Vec4(Ui::Colors::TagBg));
+    ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, Ui::Vec4(Ui::Colors::Hover));
+    ImGui::PushStyleColor(ImGuiCol_FrameBgActive, Ui::Vec4(Ui::Colors::Active));
+    ImGui::PushStyleColor(ImGuiCol_Button, Ui::Vec4(Ui::Colors::Hover));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, Ui::Vec4(Ui::Colors::Active));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, Ui::Vec4(Ui::Colors::Active));
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(20.0f, 18.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 12.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, 12.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 1.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8.0f, 7.0f));
+    ImGui::SetNextWindowPos(center, ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSizeConstraints(ImVec2(560.0f, 0.0f), ImVec2(560.0f, 4000.0f));
+    bool closeRequested = false;
+    bool openWeAfterClose = false;
+    if (ImGui::BeginPopupModal("背景设置", nullptr,
+                               ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoSavedSettings |
+                                   ImGuiWindowFlags_AlwaysAutoResize)) {
+        backgroundPanelOpen_ = true;
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        ImGui::TextUnformatted("背景");
+        ImGui::PushFont(Ui::GetFonts().small);
+        ImGui::TextDisabled("主界面与正在播放页共用 · 选择后立即生效");
+        ImGui::PopFont();
+        ImGui::Dummy(ImVec2(0.0f, 2.0f));
+        struct BackgroundOption {
+            const char* id;
+            const char* title;
+            const char* desc;
+            uint32_t icon;
+        };
+        const BackgroundOption options[6] = {
+            {"silk", "丝绸", "跟随封面取色的柔和流动丝绸", Icons::MusicNote},
+            {"mist", "烟雾", "朦胧烟雾质感，安静不抢画面", Icons::BlurOn},
+            {"aurora", "极光", "冷色极光氛围，随封面色彩变化", Icons::Bedtime},
+            {"wallpaper", "桌面壁纸", "使用当前 Windows 桌面壁纸", Icons::Image},
+            {"image", "本地图片", "从电脑里选一张图片作为背景", Icons::FolderOpen},
+            {"we", "Wallpaper Engine 壁纸", "本机工坊 / 自建壁纸库（当前支持视频壁纸）", Icons::GraphicEq},
+        };
+        const float rowW = 520.0f;
+        const float rowH = 54.0f;
+        for (const BackgroundOption& opt : options) {
+            ImGui::PushID(opt.id);
+            const ImVec2 pos = ImGui::GetCursorScreenPos();
+            const bool pressed = ImGui::InvisibleButton("##bg_option", ImVec2(rowW, rowH));
+            const bool hovered = ImGui::IsItemHovered();
+            const bool current = backgroundMode_ == opt.id;
+            if (hovered) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            if (hovered || current) {
+                dl->AddRectFilled(pos, ImVec2(pos.x + rowW, pos.y + rowH),
+                                  current ? Ui::Colors::BrandSoft : Ui::Colors::Hover, 10.0f);
+                dl->AddRect(pos, ImVec2(pos.x + rowW, pos.y + rowH),
+                            current ? IM_COL32(0xEC, 0x41, 0x41, 130) : IM_COL32(255, 255, 255, 46),
+                            10.0f, 0, 1.0f);
+            }
+            const float iconSize = 20.0f;
+            dl->AddText(Ui::GetFonts().body, iconSize,
+                        ImVec2(pos.x + 16.0f, pos.y + (rowH - iconSize) * 0.5f),
+                        current ? Ui::Colors::BrandHover : (hovered ? Ui::Colors::Text : Ui::Colors::Text2),
+                        Icons::Utf8(opt.icon).c_str());
+            dl->AddText(Ui::GetFonts().body, 15.0f, ImVec2(pos.x + 52.0f, pos.y + 8.0f),
+                        Ui::Colors::Text, opt.title);
+            dl->AddText(Ui::GetFonts().small, 12.0f, ImVec2(pos.x + 52.0f, pos.y + 30.0f),
+                        Ui::Colors::Text2, opt.desc);
+            if (current) {
+                const std::string cur = "当前";
+                const float cw = Ui::MeasureText(Ui::GetFonts().small, 12.0f, cur);
+                dl->AddText(Ui::GetFonts().small, 12.0f,
+                            ImVec2(pos.x + rowW - 16.0f - cw, pos.y + (rowH - 12.0f) * 0.5f - 1.0f),
+                            Ui::Colors::BrandHover, cur.c_str());
+            }
+            if (pressed) {
+                const std::string id = opt.id;
+                if (id == "image") {
+                    if (backgroundImagePath_.empty()) pickBackgroundImage();
+                    else setBackgroundMode("image");
+                    if (!backgroundImagePath_.empty()) closeRequested = true;
+                } else if (id == "we") {
+                    closeRequested = true;
+                    openWeAfterClose = true;
+                } else {
+                    setBackgroundMode(id);
+                    closeRequested = true;
+                }
+            }
+            ImGui::PopID();
+        }
+        ImGui::Spacing();
+        {
+            const bool waveOn = immersiveShowWave_;
+            if (waveOn) {
+                ImGui::PushStyleColor(ImGuiCol_Button, Ui::Vec4(Ui::Colors::BrandSoft));
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, Ui::Vec4(Ui::Colors::BrandSoftHover));
+                ImGui::PushStyleColor(ImGuiCol_ButtonActive, Ui::Vec4(Ui::Colors::BrandSoftHover));
+            }
+            if (ImGui::Button(waveOn ? "正在播放页显示频谱：开" : "正在播放页显示频谱：关",
+                              ImVec2(0.0f, 32.0f))) {
+                immersiveShowWave_ = !immersiveShowWave_;
+            }
+            if (waveOn) ImGui::PopStyleColor(3);
+        }
+        ImGui::Dummy(ImVec2(0.0f, 2.0f));
+        ImGui::PushFont(Ui::GetFonts().small);
+        ImGui::TextDisabled("更多背景与性能选项可在「设置」中调整");
+        ImGui::PopFont();
+        ImGui::Spacing();
+        if (ImGui::Button("关闭", ImVec2(110.0f, 32.0f))) closeRequested = true;
+        if (!ImGui::GetIO().WantTextInput && ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+            closeRequested = true;
+        }
+        if (closeRequested) {
+            backgroundPanelOpen_ = false;
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    } else {
+        backgroundPanelOpen_ = false;
+    }
+    if (openWeAfterClose) {
+        backgroundPanelOpen_ = false;
+        openWePicker();
+    }
+    ImGui::PopStyleVar(5);
+    ImGui::PopStyleColor(12);
+}
+
+void App::openWePicker() {
+    wePickerRequested_ = true;
+    weScanRequested_ = true;
+    wePickerHint_.clear();
+}
+
+void App::drawWePicker() {
+    if (wePickerRequested_) {
+        ImGui::OpenPopup("Wallpaper Engine 壁纸");
+        wePickerRequested_ = false;
+    }
+    const ImVec2 center(ImGui::GetIO().DisplaySize.x * 0.5f, ImGui::GetIO().DisplaySize.y * 0.5f);
+    // 独立设置样式：主界面（drawDialogs 之后）与正在播放页都直接调用。
+    ImGui::PushStyleColor(ImGuiCol_Text, Ui::Vec4(Ui::Colors::Text));
+    ImGui::PushStyleColor(ImGuiCol_TextDisabled, Ui::Vec4(Ui::Colors::Text2));
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, Ui::Vec4(Ui::Colors::Dialog));
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, Ui::Vec4(Ui::Colors::Dialog));
+    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1.0f, 1.0f, 1.0f, 0.20f));
+    ImGui::PushStyleColor(ImGuiCol_FrameBg, Ui::Vec4(Ui::Colors::TagBg));
+    ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, Ui::Vec4(Ui::Colors::Hover));
+    ImGui::PushStyleColor(ImGuiCol_FrameBgActive, Ui::Vec4(Ui::Colors::Active));
+    ImGui::PushStyleColor(ImGuiCol_Button, Ui::Vec4(Ui::Colors::Hover));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, Ui::Vec4(Ui::Colors::Active));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, Ui::Vec4(Ui::Colors::Active));
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(20.0f, 18.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 12.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 10.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8.0f, 7.0f));
+    const float modalH = std::min(700.0f, std::max(520.0f, ImGui::GetIO().DisplaySize.y - 36.0f));
+    ImGui::SetNextWindowPos(center, ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(830.0f, modalH), ImGuiCond_Always);
+    if (ImGui::BeginPopupModal("Wallpaper Engine 壁纸", nullptr,
+                               ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+                                   ImGuiWindowFlags_NoSavedSettings)) {
+        wePickerOpen_ = true;
+        const std::vector<Ui::WeWallpaperEntry>& all = Ui::WeWallpapers(weScanRequested_);
+        weScanRequested_ = false;
+        int playableCount = 0;
+        int sceneCount = 0;
+        int webCount = 0;
+        int presetCount = 0;
+        int otherCount = 0;
+        for (const Ui::WeWallpaperEntry& e : all) {
+            if (e.playable) ++playableCount;
+            if (e.type == "scene") ++sceneCount;
+            else if (e.type == "web") ++webCount;
+            else if (e.type == "preset") ++presetCount;
+            else if (e.type == "picture" || e.type == "image") ++otherCount;
+            else if (e.type != "video") ++otherCount;
+        }
+        ImGui::TextUnformatted("Wallpaper Engine 壁纸库（本机）");
+        ImGui::SameLine();
+        ImGui::TextDisabled("只读扫描 · 不需要 Wallpaper Engine 正在运行");
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 790.0f);
+        ImGui::TextDisabled("共 %d 个：视频 %d 个可立即用作背景；场景 %d、网页 %d 待第二阶段 WebView2 + WebWallGL；预设 %d、其他 %d 暂不可独立使用",
+                            (int)all.size(), playableCount, sceneCount, webCount, presetCount, otherCount);
+        ImGui::PopTextWrapPos();
+        ImGui::Spacing();
+        ImGui::SetNextItemWidth(300.0f);
+        ImGui::InputTextWithHint("##we_search", "搜索标题 / 工坊 ID / 文件名", weSearch_,
+                                 sizeof(weSearch_));
+        ImGui::SameLine();
+        if (ImGui::Button("重新扫描", ImVec2(92.0f, 0.0f))) {
+            weScanRequested_ = true;
+            wePickerHint_.clear();
+        }
+        ImGui::SameLine();
+        ImGui::TextDisabled("来自工坊 431960 / myprojects / defaultprojects");
+        struct WeFilterOption {
+            const char* label;
+            int id;
+        };
+        static const WeFilterOption kFilters[] = {{"全部", 0}, {"可立即使用", 1}, {"视频", 2},
+                                                  {"场景", 3}, {"网页", 4}, {"预设", 5}};
+        for (const WeFilterOption& f : kFilters) {
+            const bool active = weFilter_ == f.id;
+            if (active) {
+                ImGui::PushStyleColor(ImGuiCol_Button, Ui::Vec4(Ui::Colors::Brand));
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, Ui::Vec4(Ui::Colors::BrandHover));
+                ImGui::PushStyleColor(ImGuiCol_ButtonActive, Ui::Vec4(Ui::Colors::BrandHover));
+                ImGui::PushStyleColor(ImGuiCol_Text, Ui::Vec4(Ui::Colors::White));
+            }
+            if (ImGui::Button(f.label, ImVec2(0.0f, 26.0f))) weFilter_ = f.id;
+            if (active) ImGui::PopStyleColor(4);
+            ImGui::SameLine();
+        }
+        ImGui::NewLine();
+        // 过滤（标题 / 工坊 ID / 入口文件名 / 类型 / 来源）
+        const std::string needle = asciiLowerCopy(weSearch_);
+        std::vector<const Ui::WeWallpaperEntry*> items;
+        items.reserve(all.size());
+        for (const Ui::WeWallpaperEntry& e : all) {
+            if (weFilter_ == 1 && !e.playable) continue;
+            if (weFilter_ == 2 && e.type != "video") continue;
+            if (weFilter_ == 3 && e.type != "scene") continue;
+            if (weFilter_ == 4 && e.type != "web") continue;
+            if (weFilter_ == 5 && e.type != "preset") continue;
+            if (!needle.empty()) {
+                const std::string hay = asciiLowerCopy(e.title + " " + e.workshopId + " " +
+                                                    e.entryFile + " " + e.type + " " + e.source + " " +
+                                                    e.projectDir);
+                if (hay.find(needle) == std::string::npos) continue;
+            }
+            items.push_back(&e);
+        }
+        ImGui::TextDisabled("显示 %d / %d 个 · 选中的壁纸会保存为背景，不修改 Wallpaper Engine 设置",
+                            (int)items.size(), (int)all.size());
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0.0f, 0.0f));
+        const float listH = std::max(160.0f, modalH - 300.0f);
+        ImGui::BeginChild("##we_list", ImVec2(0.0f, listH), ImGuiChildFlags_None);
+        ImDrawList* ld = ImGui::GetWindowDrawList();
+        const float rowH = 56.0f;
+        const float rowW = ImGui::GetContentRegionAvail().x;
+        if (items.empty()) {
+            ImGui::Dummy(ImVec2(1.0f, 28.0f));
+            ImGui::TextDisabled(all.empty() ? "没有扫描到本机 Wallpaper Engine 壁纸。请确认已通过 Steam 订阅创意工坊壁纸（431960），或 Wallpaper Engine 安装在常见 Steam 库目录。"
+                                            : "没有匹配当前搜索 / 筛选的壁纸。");
+        }
+        for (size_t idx = 0; idx < items.size(); ++idx) {
+            const Ui::WeWallpaperEntry& e = *items[idx];
+            ImGui::PushID((int)idx);
+            const ImVec2 rp = ImGui::GetCursorScreenPos();
+            const bool clicked = ImGui::InvisibleButton("##we_row", ImVec2(rowW, rowH));
+            const bool hovered = ImGui::IsItemHovered();
+            ImGui::PopID();
+            if (hovered && e.playable) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            const bool current =
+                backgroundMode_ == "we" && !weWallpaperPath_.empty() && e.projectDir == weWallpaperPath_;
+            if (hovered || current) {
+                ld->AddRectFilled(rp, ImVec2(rp.x + rowW, rp.y + rowH - 2.0f),
+                                  current ? IM_COL32(0xEC, 0x41, 0x41, 56) : Ui::Colors::Hover, 10.0f);
+            }
+            // 缩略图：jpg/png 预览；gif 预览不显示，用类型色占位
+            const ImVec2 thumbMin(rp.x + 10.0f, rp.y + 6.0f);
+            const ImVec2 thumbMax(thumbMin.x + 76.0f, thumbMin.y + 42.0f);
+            ImTextureID preview = 0;
+            if (!e.previewPath.empty()) preview = Ui::CoverTextureFor(std::string(), e.previewPath);
+            if (preview != 0) {
+                int tw = 0;
+                int th = 0;
+                Ui::CoverTextureSize(preview, &tw, &th);
+                ImVec2 uv0(0, 0), uv1(1, 1);
+                if (tw > 0 && th > 0) {
+                    const float ta = (float)tw / (float)th;
+                    const float target = 76.0f / 42.0f;
+                    if (ta > target) {
+                        const float v = target / ta;
+                        uv0.x = (1.0f - v) * 0.5f;
+                        uv1.x = uv0.x + v;
+                    } else {
+                        const float v = ta / target;
+                        uv0.y = (1.0f - v) * 0.5f;
+                        uv1.y = uv0.y + v;
+                    }
+                }
+                ld->AddImageRounded(preview, thumbMin, thumbMax, uv0, uv1,
+                                    IM_COL32(255, 255, 255, e.playable ? 235 : 140), 7.0f);
+            } else {
+                ImU32 fill = IM_COL32(0x3A, 0x3A, 0x44, 200);
+                if (e.type == "video") fill = IM_COL32(0xEC, 0x41, 0x41, 96);
+                else if (e.type == "scene") fill = IM_COL32(0x7C, 0x5C, 0xE0, 110);
+                else if (e.type == "web") fill = IM_COL32(0x27, 0x9A, 0x8E, 110);
+                else if (e.type == "preset") fill = IM_COL32(0x80, 0x70, 0x60, 100);
+                ld->AddRectFilled(thumbMin, thumbMax, fill, 7.0f);
+                const std::string glyph =
+                    e.type == "video" ? Icons::Utf8(Icons::PlayArrow) : Icons::Utf8(Icons::Image);
+                const float gs = 22.0f;
+                const float gw = Ui::MeasureText(Ui::GetFonts().body, gs, glyph);
+                ld->AddText(Ui::GetFonts().body, gs,
+                            ImVec2(thumbMin.x + (76.0f - gw) * 0.5f,
+                                   thumbMin.y + (42.0f - gs) * 0.5f - 2.0f),
+                            IM_COL32(245, 245, 250, e.playable ? 225 : 140), glyph.c_str());
+            }
+            // 右侧状态
+            std::string status;
+            if (current) status = "当前使用";
+            else if (e.playable) status = "视频 · 可立即使用";
+            else if (e.type == "scene" || e.type == "web")
+                status = Ui::WeWallpaperTypeLabel(e.type) + " · 第二阶段";
+            else if (e.type == "preset") status = "预设 · 不可独立使用";
+            else if (e.type == "picture" || e.type == "image") status = "图片 · 暂未启用";
+            else status = "其他 · 暂不支持";
+            const float statusFont = 15.0f;
+            const float statusW = Ui::MeasureText(Ui::GetFonts().small, statusFont, status);
+            const ImU32 statusColor = current
+                                          ? IM_COL32(0xFF, 0x9A, 0x9A, 255)
+                                          : (e.playable ? IM_COL32(0x9A, 0xE3, 0xAE, 255)
+                                                        : IM_COL32(0x9A, 0x9A, 0xA6, 210));
+            ld->AddText(Ui::GetFonts().small, statusFont,
+                        ImVec2(rp.x + rowW - 14.0f - statusW, rp.y + 10.0f), statusColor,
+                        status.c_str());
+            const float titleX = rp.x + 100.0f;
+            const float titleW = std::max(120.0f, rowW - 100.0f - 160.0f);
+            Ui::TextEllipsis(e.title, titleW, Ui::GetFonts().body,
+                             e.playable ? IM_COL32(0xF2, 0xF2, 0xF4, 255) : IM_COL32(0xF2, 0xF2, 0xF4, 170),
+                             ImVec2(titleX, rp.y + 6.0f));
+            std::string sub = e.source;
+            if (!e.workshopId.empty()) sub += " · " + e.workshopId;
+            if (!e.entryFile.empty()) sub += " · " + e.entryFile;
+            Ui::TextEllipsis(sub, rowW - 100.0f - 20.0f, Ui::GetFonts().small,
+                             IM_COL32(0xA6, 0xA6, 0xAE, e.playable ? 255 : 170),
+                             ImVec2(titleX, rp.y + 29.0f));
+            if (hovered && !e.playable && !e.hint.empty()) {
+                ImGui::SetTooltip("%s", e.hint.c_str());
+            }
+            if (clicked) {
+                if (e.playable) {
+                    weWallpaperPath_ = e.projectDir;
+                    bili_.setSetting("ui.we_wallpaper", weWallpaperPath_);
+                    setBackgroundMode("we");
+                    AppLog::info("WeWallpaper", "选择本机壁纸：" + e.title + "（" + e.projectDir + "）");
+                    wePickerHint_.clear();
+                    wePickerOpen_ = false;
+                    ImGui::CloseCurrentPopup();
+                } else {
+                    wePickerHint_ = e.hint;
+                }
+            }
+        }
+        ImGui::EndChild();
+        ImGui::PopStyleVar();  // ItemSpacing（列表）
+        ImGui::Spacing();
+        std::string footer = wePickerHint_;
+        if (footer.empty()) {
+            if (backgroundMode_ == "we" && !weWallpaperPath_.empty()) {
+                const Ui::WeWallpaperEntry* cur = Ui::FindWeWallpaper(weWallpaperPath_);
+                if (cur != nullptr)
+                    footer = "当前使用：" + cur->title + "（" + Ui::WeWallpaperTypeLabel(cur->type) + "）";
+                else footer = "当前 WE 壁纸已不在本机库中，将回退封面氛围";
+            } else {
+                footer = "点选一张“视频”壁纸即可设为背景；Scene / 网页壁纸留待第二阶段 WebView2 + WebWallGL；依赖型预设不能独立使用。";
+            }
+        }
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 790.0f);
+        ImGui::TextDisabled("%s", footer.c_str());
+        ImGui::PopTextWrapPos();
+        ImGui::Spacing();
+        if (ImGui::Button("关闭", ImVec2(110.0f, 32.0f))) {
+            wePickerOpen_ = false;
+            ImGui::CloseCurrentPopup();
+        }
+        if (ImGui::IsKeyPressed(ImGuiKey_Escape, false) && !ImGui::GetIO().WantTextInput) {
+            wePickerOpen_ = false;
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    } else {
+        wePickerOpen_ = false;
+    }
+    ImGui::PopStyleVar(5);
+    ImGui::PopStyleColor(12);
+}
+
+void App::drawBackgroundLayer(ImDrawList* draw, float x, float y, float width, float height,
+                              float alpha, bool nowPlaying) {
+    if (draw == nullptr || width <= 1.0f || height <= 1.0f) return;
+    // 背景输出分辨率跟随当前显示尺寸：沉浸式/全屏/大窗口时提高视频壁纸的输出上限。
+    const ImGuiIO& bgIo = ImGui::GetIO();
+    Ui::WeWallpaperSetTargetSize((int)std::lround(width * bgIo.DisplayFramebufferScale.x),
+                                 (int)std::lround(height * bgIo.DisplayFramebufferScale.y));
+    const ImVec2 min(x, y);
+    const ImVec2 max(x + width, y + height);
+    std::string coverUrl;
+    std::string coverPath;
+    fillSingleCover(findSong(playingSongId_), store_.playlists(), &coverUrl, &coverPath);
+    const std::string seed = (playingTitle_.empty() ? "BiliMusic" : playingTitle_) + "|" + playingArtist_;
+    // 让在线封面开始缓存（已缓存/本地路径封面直接返回纹理）
+    Ui::CoverTextureFor(coverUrl, coverPath);
+    const Ui::ColorPalette palette = Ui::PaletteForCover(coverUrl, coverPath, seed);
+
+    ImTextureID texture = 0;
+    bool imageMode = false;
+    bool ambience = false;
+    // 第二阶段原型（仅环境变量开启）：WebView2 + WebWallGL 抓帧纹理优先作为背景。
+    ImTextureID protoTexture = 0;
+    int protoWidth = 0;
+    int protoHeight = 0;
+    if (Ui::WebSceneProtoActive()) {
+        protoTexture = Ui::WebSceneProtoTexture(&protoWidth, &protoHeight);
+    }
+    ImTextureID weTexture = 0;
+    int weWidth = 0;
+    int weHeight = 0;
+    if (backgroundMode_ == "we") {
+        weTexture = Ui::WeWallpaperTexture(weWallpaperPath_, &weWidth, &weHeight);
+    } else {
+        Ui::WeWallpaperTexture(std::string());  // 切走时暂停/释放视频壁纸解码
+    }
+    if (protoTexture != 0) {
+        texture = protoTexture;
+        imageMode = true;
+    } else if (backgroundMode_ == "wallpaper") {
+        texture = Ui::WallpaperBackgroundTexture();
+        imageMode = texture != 0;
+    } else if (backgroundMode_ == "image") {
+        texture = Ui::ImageBackgroundTexture(backgroundImagePath_);
+        imageMode = texture != 0;
+    } else if (backgroundMode_ == "we") {
+        texture = weTexture;
+        imageMode = texture != 0;
+    }
+    if (texture == 0) {
+        const std::string style = (backgroundMode_ == "mist" || backgroundMode_ == "aurora")
+                                      ? backgroundMode_
+                                      : "silk";
+        texture = Ui::AmbienceTexture(palette, style);
+        ambience = texture != 0;
+    }
+    if (texture != 0) {
+        int texW = 0, texH = 0;
+        if (protoTexture != 0) {
+            texW = protoWidth;
+            texH = protoHeight;
+        } else if (backgroundMode_ == "we") {
+            texW = weWidth;
+            texH = weHeight;
+        } else {
+            Ui::CoverTextureSize(texture, &texW, &texH);
+        }
+        ImVec2 uv0(0.0f, 0.0f), uv1(1.0f, 1.0f);
+        if (texW > 0 && texH > 0) {
+            const float screenAspect = width / height;
+            const float texAspect = (float)texW / (float)texH;
+            if (texAspect > screenAspect) {
+                const float visible = screenAspect / texAspect;
+                uv0.x = (1.0f - visible) * 0.5f;
+                uv1.x = uv0.x + visible;
+            } else {
+                const float visible = texAspect / screenAspect;
+                uv0.y = (1.0f - visible) * 0.5f;
+                uv1.y = uv0.y + visible;
+            }
+        }
+        if (ambience) {
+            // 轻微呼吸/漂移：裁掉边缘一小圈再缓慢平移 UV，不会露边
+            const float t = (float)ImGui::GetTime();
+            const float dx = std::sin(t * 0.11f) * 0.010f + std::cos(t * 0.06f) * 0.004f;
+            const float dy = std::cos(t * 0.09f) * 0.008f;
+            const float cu = (uv0.x + uv1.x) * 0.5f;
+            const float cv = (uv0.y + uv1.y) * 0.5f;
+            const float hu = (uv1.x - uv0.x) * 0.5f * 0.93f;
+            const float hv = (uv1.y - uv0.y) * 0.5f * 0.93f;
+            uv0 = ImVec2(cu - hu + dx, cv - hv + dy);
+            uv1 = ImVec2(cu + hu + dx, cv + hv + dy);
+        }
+        draw->AddImage(texture, min, max, uv0, uv1, fadeImColor(IM_COL32(255, 255, 255, 255), alpha));
+    } else {
+        draw->AddRectFilledMultiColor(min, max, fadeImColor(IM_COL32(0x18, 0x18, 0x22, 255), alpha),
+                                      fadeImColor(IM_COL32(0x18, 0x18, 0x22, 255), alpha),
+                                      fadeImColor(IM_COL32(0x08, 0x09, 0x0E, 255), alpha),
+                                      fadeImColor(IM_COL32(0x08, 0x09, 0x0E, 255), alpha));
+    }
+    if (imageMode) {
+        // 壁纸/图片/视频模式：压暗 + 上下渐变，保证界面文字可读。
+        // 视频画面亮部变化大（雪景/天空），压暗比其他图片略重一些。
+        const bool videoBackground = backgroundMode_ == "we" || protoTexture != 0;
+        const int whole = nowPlaying ? (videoBackground ? 0x70 : 0x48) : (videoBackground ? 0x96 : 0x86);
+        draw->AddRectFilled(min, max, fadeImColor(IM_COL32(0, 0, 0, whole), alpha));
+        const int topA = nowPlaying ? (videoBackground ? 0x40 : 0x24) : (videoBackground ? 0x4C : 0x3C);
+        const int botA = nowPlaying ? (videoBackground ? 0xA8 : 0x88) : (videoBackground ? 0xB0 : 0x9A);
+        draw->AddRectFilledMultiColor(min, max, fadeImColor(IM_COL32(0, 0, 0, topA), alpha),
+                                      fadeImColor(IM_COL32(0, 0, 0, topA), alpha),
+                                      fadeImColor(IM_COL32(0, 0, 0, botA), alpha),
+                                      fadeImColor(IM_COL32(0, 0, 0, botA), alpha));
+    } else {
+        const int whole = nowPlaying ? 0x10 : 0x38;
+        draw->AddRectFilled(min, max, fadeImColor(IM_COL32(0, 0, 0, whole), alpha));
+        const int topA = nowPlaying ? 0x12 : 0x34;
+        const int botA = nowPlaying ? 0x5C : 0x5E;
+        draw->AddRectFilledMultiColor(min, max, fadeImColor(IM_COL32(0, 0, 0, topA), alpha),
+                                      fadeImColor(IM_COL32(0, 0, 0, topA), alpha),
+                                      fadeImColor(IM_COL32(0, 0, 0, botA), alpha),
+                                      fadeImColor(IM_COL32(0, 0, 0, botA), alpha));
+    }
+}
+
 void App::openImmersive() {
     if (immersiveOpen_ && !immersiveClosing_) return;
     immersiveOpen_ = true;
     immersiveClosing_ = false;
     immersiveAnim_ = 0.0f;
-    immersiveEnteredTick_ = GetTickCount64();
-    immersiveVolumeOpen_ = false;
-    immersiveBgMenuOpen_ = false;
+    immersiveTab_ = 0;
+    immersiveUiAlpha_ = 1.0f;
+    immersiveLastActivityTick_ = GetTickCount64();
+    immersiveCenterAnim_ = 0.0f;
+    immersiveCenterDocked_ = false;
+    immersiveCenterDockTimer_ = 0.0f;
+    immersiveSettingsRequested_ = false;
     immersiveModeTip_.clear();
     media::AudioSpectrum::start();  // 沉浸模式期间才采集频谱（对齐 Java 版）
     AppLog::info("App", "打开沉浸模式（自下而上滑入）");
@@ -1444,8 +2408,6 @@ void App::closeImmersive() {
         immersiveFullscreen_ = false;
     }
     immersiveClosing_ = true;
-    immersiveVolumeOpen_ = false;
-    immersiveBgMenuOpen_ = false;
     AppLog::info("App", "关闭沉浸模式");
 }
 
@@ -1467,14 +2429,6 @@ void App::toggleImmersiveFullscreen() {
         immersiveFullscreen_ = false;
         AppLog::info("App", "沉浸模式：退出全屏");
     }
-}
-
-void App::pickImmersiveImage() {
-    const std::wstring path = chooseImageFileW();
-    if (path.empty()) return;
-    immersiveBgPath_ = wideToUtf8(path);
-    immersiveBgMode_ = 1;
-    AppLog::info("App", "沉浸模式自定义背景：" + immersiveBgPath_);
 }
 
 void App::drawImmersive() {
@@ -1499,143 +2453,257 @@ void App::drawImmersive() {
     const float slideOffset = (1.0f - anim) * height;
     const float scale = std::min(width / 1240.0f, height / 860.0f);
     auto px = [scale](float value) { return value * scale; };
-    auto fade = [anim](ImU32 color) { return fadeImColor(color, anim); };
 
-    // 沉浸模式期间不创建侧栏/主内容/播放条等子窗口：直接在 root 窗口里绘制，
-    // 这样整屏的鼠标命中都落在 root 上，按钮/滑条才能正常点击。
-    ImDrawList* draw = ImGui::GetWindowDrawList();
-
-    // 铺满整屏的点击拦截层（允许后续控件覆盖/命中）
-    ImGui::SetCursorPos(ImVec2(0, 0));
-    ImGui::SetNextItemAllowOverlap();
-    ImGui::InvisibleButton("##immersive_blocker", ImVec2(width, height));
-
-    const StoredSong* song = findSong(playingSongId_);
-    std::string coverUrl;
-    std::string coverPath;
-    if (song != nullptr) coverUrl = song->coverUrl;
-    if (const StoredPlaylist* playlist = currentPlaylist()) {
-        if (coverUrl.empty()) {
-            coverUrl = playlist->coverUrl;
-            coverPath = playlist->coverPath;
-        }
+    // 5 秒无操作后前景 UI 渐隐（背景保留）；鼠标移动/点击/滚轮/按键/控件交互时渐显并保持。
+    const uint64_t activityNow = GetTickCount64();
+    const bool pointerOrWheelActive = io.MouseDown[0] || io.MouseDown[1] || io.MouseDown[2] ||
+                                      io.MouseWheel != 0.0f ||
+                                      ImGui::IsMouseClicked(ImGuiMouseButton_Left) ||
+                                      ImGui::IsMouseClicked(ImGuiMouseButton_Right) ||
+                                      ImGui::IsMouseClicked(ImGuiMouseButton_Middle) ||
+                                      ImGui::IsMouseReleased(ImGuiMouseButton_Left) ||
+                                      ImGui::IsMouseReleased(ImGuiMouseButton_Right) ||
+                                      ImGui::IsMouseReleased(ImGuiMouseButton_Middle);
+    static ImVec2 lastUiMouse(-1e9f, -1e9f);
+    if (io.MousePos.x != lastUiMouse.x || io.MousePos.y != lastUiMouse.y || pointerOrWheelActive) {
+        immersiveLastActivityTick_ = activityNow;
+        lastUiMouse = io.MousePos;
     }
-    const std::string currentTitle = playingTitle_.empty() ? "还没有在播放" : playingTitle_;
-    const std::string currentArtist = playingArtist_.empty() ? "未知UP主" : playingArtist_;
-
-    // ---------------- 背景 ----------------
-    ImTextureID bgTexture = (ImTextureID)0;
-    if (immersiveBgMode_ == 0) {
-        bgTexture = Ui::BlurredWallpaperTexture();
-    } else if (immersiveBgMode_ == 1) {
-        bgTexture = Ui::BlurredImageTexture(immersiveBgPath_);
-    }
-    const ImVec2 bgMin(0.0f, slideOffset);
-    const ImVec2 bgMax(width, slideOffset + height);
-    if (bgTexture != 0) {
-        int texW = 0;
-        int texH = 0;
-        Ui::CoverTextureSize(bgTexture, &texW, &texH);
-        ImVec2 uv0(0.0f, 0.0f);
-        ImVec2 uv1(1.0f, 1.0f);
-        if (texW > 0 && texH > 0) {
-            const float screenAspect = width / height;
-            const float textureAspect = (float)texW / (float)texH;
-            if (textureAspect > screenAspect) {
-                const float visible = screenAspect / textureAspect;
-                uv0.x = (1.0f - visible) * 0.5f;
-                uv1.x = uv0.x + visible;
-            } else {
-                const float visible = textureAspect / screenAspect;
-                uv0.y = (1.0f - visible) * 0.5f;
-                uv1.y = uv0.y + visible;
+    if (immersiveLastActivityTick_ == 0) immersiveLastActivityTick_ = activityNow;
+    bool anyKeyDown = io.InputQueueCharacters.Size > 0 || io.KeyCtrl || io.KeyShift || io.KeyAlt ||
+                      io.KeySuper;
+    if (!anyKeyDown) {
+        for (int i = 0; i < ImGuiKey_NamedKey_COUNT; ++i) {
+            if (io.KeysData[i].Down || io.KeysData[i].DownDuration == 0.0f) {
+                anyKeyDown = true;
+                break;
             }
         }
-        draw->AddImage(bgTexture, bgMin, bgMax, uv0, uv1, fade(IM_COL32(255, 255, 255, 255)));
-    } else {
-        draw->AddRectFilledMultiColor(bgMin, bgMax, fade(IM_COL32(0x1B, 0x1B, 0x22, 255)),
-                                      fade(IM_COL32(0x1B, 0x1B, 0x22, 255)),
-                                      fade(IM_COL32(0x0A, 0x0A, 0x0C, 255)),
-                                      fade(IM_COL32(0x0A, 0x0A, 0x0C, 255)));
     }
-    const float midY = bgMin.y + height * 0.5f;
-    draw->AddRectFilledMultiColor(bgMin, ImVec2(width, midY), fade(IM_COL32(0, 0, 0, 0x99)),
-                                  fade(IM_COL32(0, 0, 0, 0x99)), fade(IM_COL32(0, 0, 0, 0x44)),
-                                  fade(IM_COL32(0, 0, 0, 0x44)));
-    draw->AddRectFilledMultiColor(ImVec2(0.0f, midY), bgMax, fade(IM_COL32(0, 0, 0, 0x44)),
-                                  fade(IM_COL32(0, 0, 0, 0x44)), fade(IM_COL32(0, 0, 0, 0xC8)),
-                                  fade(IM_COL32(0, 0, 0, 0xC8)));
+    const bool interacting = ImGui::IsAnyItemActive() || pointerOrWheelActive || anyKeyDown ||
+                             wePickerOpen_ || backgroundPanelOpen_ ||
+                             ImGui::IsPopupOpen("正在播放 · 输出设备") ||
+                             ImGui::IsPopupOpen("沉浸设置");
+    if (interacting) immersiveLastActivityTick_ = activityNow;
+    const bool wantUi = interacting || (activityNow - immersiveLastActivityTick_ < 5000);
+    const float targetUiAlpha = wantUi ? 1.0f : 0.0f;
+    immersiveUiAlpha_ += (targetUiAlpha - immersiveUiAlpha_) * std::min(1.0f, delta * 6.0f);
+    if (targetUiAlpha > 0.5f && immersiveUiAlpha_ > 0.995f) immersiveUiAlpha_ = 1.0f;
+    if (targetUiAlpha < 0.5f && immersiveUiAlpha_ < 0.005f) immersiveUiAlpha_ = 0.0f;
+    const float uiAlpha = immersiveUiAlpha_;
+    const bool uiInteractive = uiAlpha > 0.5f;
+
+    // 布局：左侧原位与空闲居中位置。左侧播放器常驻，空闲时缓慢移到窗口中央，交互时回到左侧。
+    const float leftXBase = px(64);
+    const float coverSize = px(320);
+    const float coverYBase = slideOffset + px(112);
+    const float blockHeight = coverSize + px(24 + 112 + 72 + 74 + 16);
+    const float idleLeftX = (width - coverSize) * 0.5f;
+    const float idleCoverY = slideOffset + (height - blockHeight) * 0.5f;
+    // 居中布局下播放器整体（含标题溢出与模式按钮）的悬停/交互区域，外扩一圈避免边缘抖动
+    const bool pointerInCenterZone =
+        io.MousePos.x >= idleLeftX - px(34) && io.MousePos.x <= idleLeftX + coverSize + px(96) &&
+        io.MousePos.y >= idleCoverY - px(18) && io.MousePos.y <= idleCoverY + blockHeight + px(14);
+    float centerTarget = 0.0f;
+    if (immersiveKeepRight_ || immersiveNoCenter_) {
+        // 保留右侧卡片或选择“空闲时不居中”时，播放器都留在左侧原位
+        immersiveCenterDocked_ = false;
+        immersiveCenterDockTimer_ = 0.0f;
+    } else if (!wantUi) {
+        // 先让顶部栏/右侧舞台渐隐，再开始缓慢居中
+        immersiveCenterDocked_ = true;
+        immersiveCenterDockTimer_ = 0.0f;
+        centerTarget = uiAlpha < 0.25f ? 1.0f : 0.0f;
+    } else {
+        if (immersiveCenterDocked_) {
+            if (pointerInCenterZone || ImGui::IsAnyItemActive()) {
+                immersiveCenterDockTimer_ = 0.0f;
+            } else {
+                // 0.2 秒宽限：鼠标从旁边移向居中播放器时不会立刻把它拉回左侧
+                immersiveCenterDockTimer_ += delta;
+                if (immersiveCenterDockTimer_ > 0.20f) {
+                    immersiveCenterDocked_ = false;
+                    immersiveCenterDockTimer_ = 0.0f;
+                }
+            }
+        }
+        centerTarget = immersiveCenterDocked_ ? 1.0f : 0.0f;
+    }
+    {
+        const float centerSpeed = centerTarget > immersiveCenterAnim_ ? (1.0f / 0.65f) : (1.0f / 0.45f);
+        const float centerStep = delta * centerSpeed;
+        if (immersiveCenterAnim_ < centerTarget) {
+            immersiveCenterAnim_ = std::min(centerTarget, immersiveCenterAnim_ + centerStep);
+        } else if (immersiveCenterAnim_ > centerTarget) {
+            immersiveCenterAnim_ = std::max(centerTarget, immersiveCenterAnim_ - centerStep);
+        }
+    }
+    const float centerK = immersiveCenterAnim_;
+    const float centerBlend = centerK * centerK * (3.0f - 2.0f * centerK);
+    const float leftX = leftXBase + (idleLeftX - leftXBase) * centerBlend;
+    const float coverY = coverYBase + (idleCoverY - coverYBase) * centerBlend;
+    const ImVec2 coverCenter(leftX + coverSize * 0.5f, coverY + coverSize * 0.5f);
+    // 右侧舞台：默认随空闲渐隐；开启“保留右侧卡片”后常驻；播放器居中/回位时为播放器让位，避免重叠
+    const float stageAlpha = (immersiveKeepRight_ ? 1.0f : uiAlpha) * (1.0f - centerBlend);
+    const bool stageInteractive = uiAlpha > 0.5f && centerBlend < 0.35f;
+    // 顶部栏/提示随空闲渐隐；左侧播放器常驻；右侧舞台按保留选项与居中状态淡入淡出
+    auto fade = [anim, uiAlpha](ImU32 color) { return fadeImColor(color, anim * uiAlpha); };
+    auto fadePlayer = [anim](ImU32 color) { return fadeImColor(color, anim); };
+    auto fadeStage = [anim, stageAlpha](ImU32 color) { return fadeImColor(color, anim * stageAlpha); };
+
+    ImDrawList* draw = ImGui::GetWindowDrawList();
+    (void)fadeImColor;
+
+    std::string coverUrl;
+    std::string coverPath;
+    const StoredSong* npSong = findSong(playingSongId_);
+    fillSingleCover(npSong, store_.playlists(), &coverUrl, &coverPath);
+    const std::string currentTitle = playingTitle_.empty() ? "还没有在播放" : playingTitle_;
+    const std::string currentArtist = playingArtist_.empty() ? "未知UP主" : playingArtist_;
+    const Ui::ColorPalette palette =
+        Ui::PaletteForCover(coverUrl, coverPath, currentTitle + "|" + currentArtist);
+    const ImU32 accentRaw = IM_COL32(palette.a[0], palette.a[1], palette.a[2], 255);
+    const ImU32 accent = fade(accentRaw);
+    const ImU32 accentPlayer = fadePlayer(accentRaw);
+    const ImU32 accentStage = fadeStage(accentRaw);
+    const bool hasCurrent = playingSongId_ >= 0 && npSong != nullptr;
+    const bool localQuality = localAudioActive_ && !currentIsOnline_;
+    const bool showQuality = currentIsOnline_ || localAudioActive_;
+    const int shownQualityId = lastStreamQualityId_ > 0 ? lastStreamQualityId_ : qualityId_;
+    // 本地音质的真实参数（来自 AudioFileInfo 解析结果，不显示演示数据）
+    std::string localCodec;
+    std::string localParams;
+    std::string localExtra;
+    if (localQuality && !localAudioTooltip_.empty()) {
+        std::string tip = localAudioTooltip_;
+        const size_t colon = tip.find("：");
+        if (colon != std::string::npos) tip = tip.substr(colon + 3);
+        std::vector<std::string> parts;
+        size_t begin = 0;
+        const std::string sep = " · ";
+        while (begin <= tip.size()) {
+            const size_t pos = tip.find(sep, begin);
+            if (pos == std::string::npos) {
+                parts.push_back(tip.substr(begin));
+                break;
+            }
+            parts.push_back(tip.substr(begin, pos - begin));
+            begin = pos + sep.size();
+        }
+        if (!parts.empty()) localCodec = parts[0];
+        if (parts.size() > 1) localParams = parts[1];
+        if (parts.size() > 2) localParams += " · " + parts[2];
+        if (parts.size() > 3) {
+            localExtra = parts[3];
+            if (parts.size() > 4) localExtra += " · " + parts[4];
+        }
+    }
+    const StoredPlaylist* npPlaylist = nullptr;
+    if (npSong != nullptr) {
+        for (const StoredPlaylist& pl : store_.playlists()) {
+            if (pl.id == npSong->playlistId) {
+                npPlaylist = &pl;
+                break;
+            }
+        }
+    }
+    const std::string npPlaylistName = npPlaylist != nullptr ? npPlaylist->title : std::string("—");
+    const std::vector<const StoredSong*> npQueue = currentSongs();
+    auto formatMs = [](double ms) {
+        if (ms <= 0.0) return std::string("--:--");
+        const int64_t total = (int64_t)(ms / 1000.0);
+        char buffer[32];
+        std::snprintf(buffer, sizeof(buffer), "%lld:%02lld", (long long)(total / 60),
+                      (long long)(total % 60));
+        return std::string(buffer);
+    };
+    // 按比例缩放字号并做省略号截断（TextEllipsis 使用字体原生字号，不适合缩放的沉浸页）
+    auto ellipsis = [&](const std::string& text, float maxWidth, ImFont* font, float fontSize,
+                        ImU32 color, ImVec2 pos) {
+        std::string out = text;
+        if (Ui::MeasureRichText(font, fontSize, out) > maxWidth) {
+            while (!out.empty() && Ui::MeasureRichText(font, fontSize, out + "…") > maxWidth) {
+                size_t cut = out.size() - 1;
+                while (cut > 0 && ((unsigned char)out[cut] & 0xC0) == 0x80) --cut;
+                out.erase(cut);
+            }
+            out += "…";
+        }
+        if (!out.empty()) Ui::DrawRichText(font, fontSize, pos, color, out);
+    };
+
+    // ---------------- 背景：封面取色 / 桌面壁纸 / 本地图片 ----------------
+    drawBackgroundLayer(draw, 0.0f, slideOffset, width, height, anim, true);
 
     // ---------------- 本地控件（前景 drawlist 版本）----------------
     auto roundButton = [&](const char* id, uint32_t icon, float x, float y, float size,
-                           float iconSize, bool active, ImU32 background) -> bool {
+                           float iconSize, bool active, ImU32 background,
+                           float alphaScale = 1.0f, bool interactive = true) -> bool {
         ImGui::SetCursorScreenPos(ImVec2(x, y));
         ImGui::SetNextItemAllowOverlap();
         ImGui::PushID(id);
-        const bool clicked = ImGui::InvisibleButton("##btn", ImVec2(size, size));
-        const bool hovered = ImGui::IsItemHovered();
+        const bool rawClicked = ImGui::InvisibleButton("##btn", ImVec2(size, size));
+        const bool hovered = interactive && ImGui::IsItemHovered();
         ImGui::PopID();
         if (hovered) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
         const ImVec2 center(x + size * 0.5f, y + size * 0.5f);
         ImU32 bgColor = background;
         if (hovered) {
-            bgColor = background == IM_COL32(0, 0, 0, 0)
-                          ? IM_COL32(255, 255, 255, 0x22)
-                          : IM_COL32(0xEC, 0x41, 0x41, 0xDD);
+            bgColor = background == IM_COL32(0, 0, 0, 0) ? IM_COL32(255, 255, 255, 0x24)
+                                                         : IM_COL32(255, 255, 255, 0x46);
         }
-        if (bgColor != IM_COL32(0, 0, 0, 0)) draw->AddCircleFilled(center, size * 0.5f, fade(bgColor), 32);
+        if (bgColor != IM_COL32(0, 0, 0, 0))
+            draw->AddCircleFilled(center, size * 0.5f, fadeImColor(bgColor, anim * alphaScale), 32);
         const std::string glyph = Icons::Utf8(icon);
         draw->AddText(Ui::GetFonts().body, iconSize,
                       ImVec2(center.x - iconSize * 0.5f, center.y - iconSize * 0.325f),
-                      fade(hovered || active ? IM_COL32(255, 255, 255, 255)
-                                             : IM_COL32(255, 255, 255, 220)),
+                      fadeImColor(hovered || active ? IM_COL32(255, 255, 255, 255)
+                                                    : IM_COL32(255, 255, 255, 230),
+                                  anim * alphaScale),
                       glyph.c_str());
-        return clicked;
+        return interactive && rawClicked;
     };
     auto playButton = [&](const char* id, float centerX, float centerY, float size) -> bool {
         ImGui::SetCursorScreenPos(ImVec2(centerX - size * 0.5f, centerY - size * 0.5f));
         ImGui::SetNextItemAllowOverlap();
         ImGui::PushID(id);
-        const bool clicked = ImGui::InvisibleButton("##play", ImVec2(size, size));
+        const bool rawClicked = ImGui::InvisibleButton("##play", ImVec2(size, size));
         const bool hovered = ImGui::IsItemHovered();
         ImGui::PopID();
         if (hovered) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
         draw->AddCircleFilled(ImVec2(centerX, centerY), size * 0.5f,
-                              fade(hovered ? IM_COL32(0xF0, 0x52, 0x52, 255)
-                                           : IM_COL32(0xEC, 0x41, 0x41, 255)),
-                              48);
-        const ImU32 white = fade(IM_COL32(255, 255, 255, 255));
+                              fadePlayer(IM_COL32(255, 255, 255, hovered ? 255 : 240)), 48);
+        const ImU32 ink = fadePlayer(IM_COL32(0x14, 0x14, 0x1C, 255));
         if (playing_) {
-            // 两条竖杠间隙收窄（用户反馈太宽）
             const float barWidth = size * 0.095f;
             const float barHeight = size * 0.31f;
             const float gap = size * 0.052f;
             draw->AddRectFilled(ImVec2(centerX - gap - barWidth, centerY - barHeight * 0.5f),
-                                ImVec2(centerX - gap, centerY + barHeight * 0.5f), white, 1.0f);
+                                ImVec2(centerX - gap, centerY + barHeight * 0.5f), ink, 1.0f);
             draw->AddRectFilled(ImVec2(centerX + gap, centerY - barHeight * 0.5f),
-                                ImVec2(centerX + gap + barWidth, centerY + barHeight * 0.5f), white,
+                                ImVec2(centerX + gap + barWidth, centerY + barHeight * 0.5f), ink,
                                 1.0f);
         } else {
-            // 三角形重心居中（用户反馈偏右，apex 往左收一点）
             const float half = size * 0.155f;
             const ImVec2 a(centerX - half * 0.6f + size * 0.025f, centerY - half);
             const ImVec2 b(centerX - half * 0.6f + size * 0.025f, centerY + half);
             const ImVec2 c(centerX + half * 0.85f, centerY);
-            draw->AddTriangleFilled(a, b, c, white);
+            draw->AddTriangleFilled(a, b, c, ink);
         }
-        return clicked;
+        return rawClicked;
     };
     auto coverImage = [&](const std::string& seed, float x, float y, float size, float radius) {
+        (void)seed;
         const ImTextureID texture = Ui::CoverTextureFor(coverUrl, coverPath);
         if (texture == 0) {
             draw->AddRectFilled(ImVec2(x, y), ImVec2(x + size, y + size),
-                                fade(IM_COL32(0x33, 0x33, 0x3D, 255)), radius);
+                                fadePlayer(IM_COL32(0x33, 0x33, 0x3D, 235)), radius);
             const std::string glyph = Icons::Utf8(Icons::MusicNote);
             const float textSize = size * 0.30f;
             const float textWidth = Ui::MeasureText(Ui::GetFonts().xl, textSize, glyph);
             draw->AddText(Ui::GetFonts().xl, textSize,
                           ImVec2(x + (size - textWidth) * 0.5f, y + size * 0.5f - textSize * 0.4f),
-                          fade(IM_COL32(255, 255, 255, 235)), glyph.c_str());
+                          fadePlayer(IM_COL32(255, 255, 255, 235)), glyph.c_str());
             return;
         }
         int texW = 0;
@@ -1655,7 +2723,7 @@ void App::drawImmersive() {
             }
         }
         draw->AddImageRounded(texture, ImVec2(x, y), ImVec2(x + size, y + size), uv0, uv1,
-                              fade(IM_COL32(255, 255, 255, 255)), radius);
+                              fadePlayer(IM_COL32(255, 255, 255, 255)), radius);
     };
     // 返回 true 表示松手（finished），changed 通过引用返回
     auto slider = [&](const char* id, float x, float y, float width, float* value,
@@ -1679,237 +2747,593 @@ void App::drawImmersive() {
             }
         }
         const float centerY = y + px(14) * 0.5f;
-        draw->AddRectFilled(ImVec2(x, centerY - barHeight * 0.5f),
-                            ImVec2(x + width, centerY + barHeight * 0.5f),
-                            fade(IM_COL32(255, 255, 255, 0x40)), barHeight * 0.5f);
+        const float barH = hovered || active ? barHeight * 1.6f : barHeight;
+        draw->AddRectFilled(ImVec2(x, centerY - barH * 0.5f), ImVec2(x + width, centerY + barH * 0.5f),
+                            fadePlayer(IM_COL32(255, 255, 255, 0x3C)), barH * 0.5f);
         const float played = x + width * (*value);
         if (played > x) {
-            draw->AddRectFilled(ImVec2(x, centerY - barHeight * 0.5f),
-                                ImVec2(played, centerY + barHeight * 0.5f),
-                                fade(IM_COL32(0xEC, 0x41, 0x41, 255)), barHeight * 0.5f);
+            draw->AddRectFilled(ImVec2(x, centerY - barH * 0.5f), ImVec2(played, centerY + barH * 0.5f),
+                                accentPlayer, barH * 0.5f);
         }
         if (hovered || active) {
-            draw->AddCircleFilled(ImVec2(played, centerY), px(5),
-                                  fade(IM_COL32(255, 255, 255, 255)), 16);
+            draw->AddCircleFilled(ImVec2(played, centerY), px(5.5f),
+                                  fadePlayer(IM_COL32(255, 255, 255, 255)), 20);
         }
         return deactivated;
     };
 
-    // ---------------- 左上角：时间 / 日期 ----------------
-    const std::time_t nowTime = std::time(nullptr);
-    std::tm localTime{};
-    localtime_s(&localTime, &nowTime);
-    static const char* kWeekNames[] = {"星期日", "星期一", "星期二", "星期三",
-                                       "星期四", "星期五", "星期六"};
-    char clockText[16];
-    std::snprintf(clockText, sizeof(clockText), "%02d:%02d", localTime.tm_hour, localTime.tm_min);
-    char dateText[48];
-    std::snprintf(dateText, sizeof(dateText), "%d月%d日 %s", localTime.tm_mon + 1,
-                  localTime.tm_mday, kWeekNames[localTime.tm_wday % 7]);
-    draw->AddText(Ui::GetFonts().xl, px(42), ImVec2(px(28), slideOffset + px(22)),
-                  fade(IM_COL32(255, 255, 255, 255)), clockText);
-    draw->AddText(Ui::GetFonts().small, px(15), ImVec2(px(28), slideOffset + px(74)),
-                  fade(IM_COL32(255, 255, 255, 0x99)), dateText);
-
-    // ---------------- 右上角按钮 ----------------
+    // ---------------- 顶部栏 ----------------
+    const float topBarY = slideOffset + px(22);
+    const float pillH = px(36);
+    static const char* kTabLabels[3] = {"正在播放", "待播清单", "歌曲信息"};
+    float tabX = px(28);
+    for (int i = 0; i < 3; ++i) {
+        const float fs = px(15);
+        const float tw = Ui::MeasureText(Ui::GetFonts().body, fs, kTabLabels[i]) + px(32);
+        ImGui::SetCursorScreenPos(ImVec2(tabX, topBarY));
+        ImGui::SetNextItemAllowOverlap();
+        ImGui::PushID(i + 700);
+        const bool rawClicked = ImGui::InvisibleButton("##np_tab", ImVec2(tw, pillH));
+        const bool hovered = uiInteractive && ImGui::IsItemHovered();
+        ImGui::PopID();
+        if (hovered) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        const bool active = immersiveTab_ == i;
+        const ImU32 pillBg = active ? (hovered ? IM_COL32(255, 255, 255, 255) : IM_COL32(255, 255, 255, 236))
+                                    : (hovered ? IM_COL32(255, 255, 255, 56) : IM_COL32(255, 255, 255, 28));
+        draw->AddRectFilled(ImVec2(tabX, topBarY), ImVec2(tabX + tw, topBarY + pillH), fade(pillBg),
+                            pillH * 0.5f);
+        draw->AddText(Ui::GetFonts().body, fs,
+                      ImVec2(tabX + px(16), topBarY + (pillH - fs) * 0.5f),
+                      active ? fade(IM_COL32(0x16, 0x16, 0x1E, 255))
+                             : fade(hovered ? IM_COL32(255, 255, 255, 255) : IM_COL32(255, 255, 255, 220)),
+                      kTabLabels[i]);
+        if (uiInteractive && rawClicked) immersiveTab_ = i;
+        tabX += tw + px(8);
+    }
+    // 居中：收起
+    const float collapseSize = px(42);
+    if (roundButton("np_collapse", Icons::ExpandMore, width * 0.5f - collapseSize * 0.5f,
+                    topBarY - px(3), collapseSize, px(24), false, IM_COL32(255, 255, 255, 28),
+                    uiAlpha, uiInteractive)) {
+        closeImmersive();
+    }
+    // 右侧：关闭 / 全屏 / 输出设备 / 沉浸设置 / 背景
+    const uint64_t uiTick = GetTickCount64();
     const float btnSize = px(40);
-    const float btnGap = px(8);
-    const float btnY = slideOffset + px(20);
-    const float rightEdge = width - px(20);
-    const float closeX = rightEdge - btnSize;
-    const float settingsX = closeX - btnGap - btnSize;
-    const float volumeX = settingsX - btnGap - btnSize;
-    const float modeX = volumeX - btnGap - btnSize;
-    const float fullscreenX = modeX - btnGap - btnSize;
-    const float deviceX = fullscreenX - btnGap - btnSize;
+    const float btnY = topBarY - px(2);
+    const float rightEdge = width - px(28);
+    float rightX = rightEdge - btnSize;
+    if (roundButton("np_close", Icons::Close, rightX, btnY, btnSize, px(22), false,
+                    IM_COL32(255, 255, 255, 28), uiAlpha, uiInteractive)) {
+        closeImmersive();
+    }
+    rightX -= btnSize + px(8);
+    if (roundButton("np_fullscreen", immersiveFullscreen_ ? Icons::FullscreenExit : Icons::Fullscreen,
+                    rightX, btnY, btnSize, px(22), immersiveFullscreen_, IM_COL32(255, 255, 255, 28),
+                    uiAlpha, uiInteractive)) {
+        toggleImmersiveFullscreen();
+    }
+    rightX -= btnSize + px(8);
+    if (roundButton("np_device", Icons::Headset, rightX, btnY, btnSize, px(22), false,
+                    IM_COL32(255, 255, 255, 28), uiAlpha, uiInteractive)) {
+        refreshOutputDevices();
+        immersiveDeviceDialogRequested_ = true;
+    }
+    rightX -= btnSize + px(8);
+    const float settingsBtnX = rightX;
+    if (roundButton("np_settings", Icons::Settings, settingsBtnX, btnY, btnSize, px(20), false,
+                    IM_COL32(255, 255, 255, 28), uiAlpha, uiInteractive)) {
+        immersiveSettingsRequested_ = true;
+        immersiveLastActivityTick_ = GetTickCount64();
+        AppLog::info("App", "沉浸设置：点击齿轮");
+    }
+    rightX -= btnSize + px(10);
+    const std::string bgLabel = "背景 · " + backgroundModeDisplayName(backgroundMode_);
+    const float bgFont = px(14);
+    const float bgW = Ui::MeasureText(Ui::GetFonts().small, bgFont, bgLabel) + px(32);
+    const float bgX = rightX - bgW;
+    const float bgToggleY = btnY;
+    ImGui::SetCursorScreenPos(ImVec2(bgX, bgToggleY));
+    ImGui::SetNextItemAllowOverlap();
+    ImGui::PushID("np_bg_toggle");
+    const bool bgClickedRaw = ImGui::InvisibleButton("##pill", ImVec2(bgW, btnSize));
+    const bool bgHovered = uiInteractive && ImGui::IsItemHovered();
+    ImGui::PopID();
+    if (bgHovered) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+    draw->AddRectFilled(ImVec2(bgX, bgToggleY), ImVec2(bgX + bgW, bgToggleY + btnSize),
+                        fade(backgroundPanelOpen_ ? IM_COL32(255, 255, 255, 78)
+                                                  : (bgHovered ? IM_COL32(255, 255, 255, 56)
+                                                               : IM_COL32(255, 255, 255, 28))),
+                        btnSize * 0.5f);
+    draw->AddText(Ui::GetFonts().small, bgFont,
+                  ImVec2(bgX + px(16), bgToggleY + (btnSize - bgFont) * 0.5f),
+                  fade(IM_COL32(255, 255, 255, 236)), bgLabel.c_str());
+    if (uiInteractive && bgClickedRaw) openBackgroundPanel();
+
+
+    // ---------------- 左侧：封面 / 标题 / 音质胶囊 / 进度 / 控制 / 音量 ----------------
+    coverImage(currentTitle, leftX, coverY, coverSize, px(24));
+    draw->AddRect(ImVec2(leftX, coverY), ImVec2(leftX + coverSize, coverY + coverSize),
+                  fadePlayer(IM_COL32(255, 255, 255, 36)), px(24), 0, px(1));
+    const float textY = coverY + coverSize + px(24);
+    ellipsis(currentTitle, coverSize + px(96), Ui::GetFonts().xl, px(28),
+             fadePlayer(IM_COL32(255, 255, 255, 255)), ImVec2(leftX, textY));
+    const float artistY = textY + px(40);
+    ellipsis(currentArtist, coverSize + px(96), Ui::GetFonts().body, px(16),
+             fadePlayer(IM_COL32(255, 255, 255, 0xB8)), ImVec2(leftX, artistY));
+    const float pillY = textY + px(70);
+    if (showQuality) {
+        const std::string qText = localQuality ? localAudioLabel_ : qualityNameForId(shownQualityId);
+        if (!qText.empty()) {
+            const float qFont = px(13);
+            const float qW = Ui::MeasureText(Ui::GetFonts().small, qFont, qText) + px(26);
+            const float qH = px(28);
+            draw->AddRectFilled(ImVec2(leftX, pillY), ImVec2(leftX + qW, pillY + qH),
+                                fadePlayer(IM_COL32(255, 255, 255, 32)), qH * 0.5f);
+            draw->AddRect(ImVec2(leftX, pillY), ImVec2(leftX + qW, pillY + qH),
+                          fadePlayer(IM_COL32(255, 255, 255, 52)), qH * 0.5f, 0, px(1));
+            draw->AddText(Ui::GetFonts().small, qFont,
+                          ImVec2(leftX + px(13), pillY + (qH - qFont) * 0.5f),
+                          fadePlayer(IM_COL32(255, 255, 255, 240)), qText.c_str());
+        }
+    }
+    // 进度
+    const float progressY = textY + px(112);
+    static bool npSeeking = false;
+    static float npSeekDraft = 0.0f;
+    const float ratio = durationMs_ > 0.0 ? (float)(positionMs_ / durationMs_) : 0.0f;
+    float progressValue = npSeeking ? npSeekDraft : (ratio < 0.0f ? 0.0f : (ratio > 1.0f ? 1.0f : ratio));
+    bool seekChanged = false;
+    const bool seekFinished = slider("##np_seek", leftX, progressY, coverSize, &progressValue, px(4), &seekChanged);
+    if (seekChanged) {
+        npSeeking = true;
+        npSeekDraft = progressValue;
+    }
+    if (seekFinished) {
+        npSeeking = false;
+        if (durationMs_ > 0.0) {
+            const double target = (double)progressValue * durationMs_;
+            const int seekResult = engine_.seekMs((int64_t)target);
+            AppLog::info("App", "seek（正在播放页）-> " + std::to_string((int)target) +
+                                    " ms rc=" + std::to_string(seekResult));
+            if (seekResult >= 0) requestSeekPreview(target);
+        }
+    }
+    const double shownPosition = npSeeking ? (double)npSeekDraft * durationMs_ : positionMs_;
+    const float timeY = progressY + px(18);
+    const std::string posText = formatMs(shownPosition);
+    const std::string durText = formatMs(durationMs_);
+    draw->AddText(Ui::GetFonts().small, px(13), ImVec2(leftX, timeY),
+                  fadePlayer(IM_COL32(255, 255, 255, 0xC8)), posText.c_str());
+    draw->AddText(Ui::GetFonts().small, px(13),
+                  ImVec2(leftX + coverSize - Ui::MeasureText(Ui::GetFonts().small, px(13), durText), timeY),
+                  fadePlayer(IM_COL32(255, 255, 255, 0x96)), durText.c_str());
+
+    // 播放控制
+    const float controlsCenterY = progressY + px(72);
+    const float playSize = px(58);
     uint32_t modeIcon = Icons::PlaylistPlay;
     if (mode_ == 1) modeIcon = Icons::Repeat;
     else if (mode_ == 2) modeIcon = Icons::RepeatOne;
     else if (mode_ == 3) modeIcon = Icons::Shuffle;
-    const uint32_t volumeIcon = volume_ <= 0 ? Icons::VolumeOff
-                                             : (volume_ < 50 ? Icons::VolumeDown : Icons::VolumeUp);
-    const ImU32 buttonBackground = IM_COL32(0, 0, 0, 0x55);
-    if (roundButton("imm_fullscreen", immersiveFullscreen_ ? Icons::FullscreenExit : Icons::Fullscreen,
-                    fullscreenX, btnY, btnSize, px(20), immersiveFullscreen_, buttonBackground)) {
-        toggleImmersiveFullscreen();
-    }
-    // 沉浸界面也能切播放设备（之前只能在普通界面里切，用户反馈沉浸页没有入口）
-    if (roundButton("imm_device", Icons::Headset, deviceX, btnY, btnSize, px(20), false,
-                    buttonBackground)) {
-        immersiveVolumeOpen_ = false;
-        immersiveBgMenuOpen_ = false;
-        refreshOutputDevices();
-        immersiveDeviceDialogRequested_ = true;
-    }
-    if (roundButton("imm_mode", modeIcon, modeX, btnY, btnSize, px(20), false, buttonBackground)) {
+    if (roundButton("np_mode", modeIcon, coverCenter.x - px(166) - px(20), controlsCenterY - px(20),
+                    px(40), px(20), false, IM_COL32(0, 0, 0, 0))) {
         setPlayMode((mode_ + 1) % 4);
-        immersiveModeTip_ = formatModeName(mode_);
-        immersiveModeTipUntil_ = GetTickCount64() + 2000;
-        setStatus("播放模式：" + immersiveModeTip_);
+        immersiveModeTip_ = "播放模式：" + formatModeName(mode_);
+        immersiveModeTipUntil_ = GetTickCount64() + 1600;
     }
-    // 音量按钮：悬停自动展开（不再用点击切换，见下方音量条逻辑）
-    roundButton("imm_volume", volumeIcon, volumeX, btnY, btnSize, px(20),
-                immersiveVolumeAnim_ > 0.5f, buttonBackground);
-    if (roundButton("imm_bg", Icons::Settings, settingsX, btnY, btnSize, px(20), immersiveBgMenuOpen_,
-                    buttonBackground)) {
-        immersiveBgMenuOpen_ = !immersiveBgMenuOpen_;
-        immersiveVolumeOpen_ = false;
+    if (roundButton("np_prev", Icons::SkipPrevious, coverCenter.x - px(104) - px(24),
+                    controlsCenterY - px(24), px(48), px(26), false, IM_COL32(0, 0, 0, 0))) {
+        playPrevious();
     }
-    if (roundButton("imm_close", Icons::Close, closeX, btnY, btnSize, px(20), false,
-                    buttonBackground)) {
-        closeImmersive();
+    if (playButton("np_play", coverCenter.x, controlsCenterY, playSize)) togglePlayback();
+    if (roundButton("np_next", Icons::SkipNext, coverCenter.x + px(104) - px(24),
+                    controlsCenterY - px(24), px(48), px(26), false, IM_COL32(0, 0, 0, 0))) {
+        playNext();
+    }
+    if (!immersiveModeTip_.empty() && uiTick < immersiveModeTipUntil_) {
+        const float tipFont = px(13);
+        const float tipW = Ui::MeasureText(Ui::GetFonts().small, tipFont, immersiveModeTip_);
+        draw->AddText(Ui::GetFonts().small, tipFont,
+                      ImVec2(coverCenter.x - tipW * 0.5f, controlsCenterY + px(42)),
+                      fadePlayer(IM_COL32(255, 255, 255, 0xB4)), immersiveModeTip_.c_str());
     }
 
-    // ---------------- 音量弹层（悬停展开 + 滑入/淡出动画） ----------------
-    // 鼠标停在音量按钮上 → 音量条滑出；可直接移到音量条上拖动/滚轮；离开后延迟收起。
-    // 「悬停桥」覆盖按钮与音量条之间的空隙：鼠标经过空白时不算离开，避免反复开合。
-    const ImVec2 volumeMouse = io.MousePos;
-    const float panelW = px(280);
-    const float panelH = px(46);
-    const ImVec2 pMin(width - px(20) - panelW, slideOffset + px(72));
-    const ImVec2 pMax(pMin.x + panelW, pMin.y + panelH);
-    const bool onVolumeButton = volumeMouse.x >= volumeX && volumeMouse.x <= volumeX + btnSize &&
-                                volumeMouse.y >= btnY && volumeMouse.y <= btnY + btnSize;
-    const bool onVolumeBridge = volumeMouse.x >= pMin.x && volumeMouse.x <= pMax.x &&
-                                volumeMouse.y >= btnY + btnSize && volumeMouse.y <= pMin.y;
-    const bool onVolumePanel = volumeMouse.x >= pMin.x && volumeMouse.x <= pMax.x &&
-                               volumeMouse.y >= pMin.y && volumeMouse.y <= pMax.y;
-    const bool volumePanelShown = immersiveVolumeAnim_ > 0.01f;
-    const bool hoveringVolume =
-        onVolumeButton || (volumePanelShown && (onVolumeBridge || onVolumePanel));
-    if (hoveringVolume) {
-        immersiveVolumeLeaveTick_ = 0;
-    } else if (volumePanelShown && immersiveVolumeLeaveTick_ == 0) {
-        immersiveVolumeLeaveTick_ = GetTickCount64();
+    // 音量
+    const float volumeY = controlsCenterY + px(74);
+    const uint32_t volumeIcon = volume_ <= 0 ? Icons::VolumeOff
+                                           : (volume_ < 50 ? Icons::VolumeDown : Icons::VolumeUp);
+    const float volumeIconSize = px(20);
+    // 喇叭字形视觉中心对准音量条中心线（与滑条同高）
+    draw->AddText(Ui::GetFonts().body, volumeIconSize,
+                  ImVec2(leftX + px(8), volumeY - volumeIconSize * 0.325f),
+                  fadePlayer(IM_COL32(255, 255, 255, 0xCC)), Icons::Utf8(volumeIcon).c_str());
+    // 滚轮音量：鼠标位于喇叭/音量条区域时生效（界面隐藏时滚轮先唤醒界面，也允许直接调音量）
+    const bool volumeZone = io.MousePos.x >= leftX && io.MousePos.x <= leftX + coverSize &&
+                            io.MousePos.y >= volumeY - px(18) && io.MousePos.y <= volumeY + px(18) &&
+                            !backgroundPanelOpen_ && !wePickerOpen_ &&
+                            !ImGui::IsPopupOpen("正在播放 · 输出设备") &&
+                            !ImGui::IsPopupOpen("沉浸设置");
+    if (volumeZone && io.MouseWheel != 0.0f) {
+        const int direction = io.MouseWheel > 0.0f ? 1 : -1;
+        const int steps = std::max(1, (int)std::lround(std::fabs(io.MouseWheel) * 2.0f));
+        const int newVolume = std::clamp(volume_ + direction * steps, 0, 100);
+        if (newVolume != volume_) {
+            volume_ = newVolume;
+            engine_.setVolume(volume_);
+            bili_.setSetting("desktop.volume", std::to_string(volume_));
+        }
+        immersiveLastActivityTick_ = GetTickCount64();
     }
-    // 离开后延迟 220ms 再收：鼠标从按钮移向音量条途中短暂经过空白也不会打断；
-    // 只有「当前已经展开」才享受延迟，避免收起后又被旧计时器重新打开。
-    const bool volumeTarget =
-        hoveringVolume ||
-        (immersiveVolumeAnim_ > 0.001f && immersiveVolumeLeaveTick_ != 0 &&
-         GetTickCount64() - immersiveVolumeLeaveTick_ < 220);
-    const float volumeStep = std::min(1.0f, io.DeltaTime * 14.0f);
-    if (volumeTarget) {
-        immersiveVolumeAnim_ = std::min(1.0f, immersiveVolumeAnim_ + volumeStep);
-    } else {
-        immersiveVolumeAnim_ = std::max(0.0f, immersiveVolumeAnim_ - volumeStep);
-    }
-    immersiveVolumeOpen_ = immersiveVolumeAnim_ > 0.01f;
-
-    if (immersiveVolumeAnim_ > 0.001f) {
-        const float ease = 1.0f - std::pow(1.0f - immersiveVolumeAnim_, 3.0f);  // easeOutCubic
-        const float slide = (1.0f - ease) * px(12);
-        const ImVec2 qMin(pMin.x, pMin.y - slide);
-        const ImVec2 qMax(pMax.x, pMax.y - slide);
-        const float panelAlpha = ease * anim;
-        draw->AddRectFilled(qMin, qMax,
-                            fadeImColor(IM_COL32(0x1C, 0x1C, 0x22, 0xEE), panelAlpha), px(12));
-        const std::string glyph = Icons::Utf8(volumeIcon);
-        draw->AddText(Ui::GetFonts().body, px(18),
-                      ImVec2(qMin.x + px(14), qMin.y + panelH * 0.5f - px(18) * 0.325f),
-                      fadeImColor(IM_COL32(255, 255, 255, 255), panelAlpha), glyph.c_str());
-        float value = volume_ / 100.0f;
-        bool volumeChanged = false;
-        const bool volumeFinished =
-            slider("##imm_volume_slider", qMin.x + px(46), qMin.y + panelH * 0.5f - px(7),
-                   panelW - px(46) - px(52), &value, px(4), &volumeChanged);
-        if (volumeChanged) {
-            volume_ = (int)std::lround(value * 100.0f);
-            volume_ = volume_ < 0 ? 0 : (volume_ > 100 ? 100 : volume_);
+    float volumeValue = std::clamp(volume_ / 100.0f, 0.0f, 1.0f);
+    bool volumeChanged = false;
+    const bool volumeFinished =
+        slider("##np_volume", leftX + px(36), volumeY - px(7), coverSize - px(84), &volumeValue,
+               px(4), &volumeChanged);
+    if (volumeChanged || volumeFinished) {
+        const int newVolume =
+            std::max(0, std::min(100, (int)std::lround(volumeValue * 100.0f)));
+        if (newVolume != volume_) {
+            volume_ = newVolume;
             engine_.setVolume(volume_);
         }
         if (volumeFinished) bili_.setSetting("desktop.volume", std::to_string(volume_));
-        char volumeText[8];
-        std::snprintf(volumeText, sizeof(volumeText), "%d", volume_);
-        const float volumeTextWidth = Ui::MeasureText(Ui::GetFonts().small, px(15), volumeText);
-        draw->AddText(Ui::GetFonts().small, px(15),
-                      ImVec2(qMax.x - px(14) - volumeTextWidth,
-                             qMin.y + panelH * 0.5f - px(15) * 0.55f),
-                      fadeImColor(IM_COL32(255, 255, 255, 0xCC), panelAlpha), volumeText);
     }
+    const std::string volumeText = std::to_string(volume_) + "%";
+    const float volFont = px(13);
+    draw->AddText(Ui::GetFonts().small, volFont,
+                  ImVec2(leftX + coverSize - Ui::MeasureText(Ui::GetFonts().small, volFont, volumeText),
+                         volumeY - volFont * 0.5f),
+                  fadePlayer(IM_COL32(255, 255, 255, 0xB4)), volumeText.c_str());
 
-    // ---------------- 背景设置弹层 ----------------
-    if (immersiveBgMenuOpen_) {
-        const float menuW = px(200);
-        const float rowH = px(34);
-        const ImVec2 mMin(width - px(20) - menuW, slideOffset + px(72));
-        const float menuH = rowH * 5 + px(1) + px(12);
-        draw->AddRectFilled(mMin, ImVec2(mMin.x + menuW, mMin.y + menuH),
-                            fade(IM_COL32(0x1C, 0x1C, 0x22, 0xEE)), px(12));
-        static const char* kBgLabels[3] = {"桌面壁纸", "自定义图片", "纯色"};
-        for (int i = 0; i < 3; ++i) {
-            const float rowY = mMin.y + px(6) + rowH * i;
-            ImGui::SetCursorScreenPos(ImVec2(mMin.x, rowY));
-            ImGui::PushID(i);
-            const bool clicked = ImGui::InvisibleButton("##bg_row", ImVec2(menuW, rowH));
-            const bool hovered = ImGui::IsItemHovered();
-            ImGui::PopID();
-            if (hovered) {
-                draw->AddRectFilled(ImVec2(mMin.x, rowY), ImVec2(mMin.x + menuW, rowY + rowH),
-                                    fade(IM_COL32(255, 255, 255, 0x14)));
-                ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+    draw->AddText(Ui::GetFonts().small, px(12), ImVec2(leftX, slideOffset + height - px(36)),
+                  fade(IM_COL32(255, 255, 255, 0x8C)), "按 Esc 收起 · F11 全屏 · 空格 播放/暂停");
+
+    // ---------------- 右侧舞台 ----------------
+    // 舞台整体随 stageAlpha 淡出；播放器居中时跳过绘制，避免隐藏的列表子窗口抢占点击/滚轮
+    if (stageAlpha > 0.001f) {
+    const float stageX = width * 0.50f + px(40);
+    const float stageRight = width - px(64);
+    const float stageW = stageRight - stageX;
+    const float stageTop = slideOffset + px(104);
+    const float stageBottom = slideOffset + height - px(56);
+    auto stageHeader = [&](const std::string& leftText, const std::string& rightText) {
+        const float lf = px(15);
+        draw->AddText(Ui::GetFonts().body, lf, ImVec2(stageX, stageTop),
+                      fadeStage(IM_COL32(255, 255, 255, 0xE6)), leftText.c_str());
+        const float rf = px(13);
+        const float rw = Ui::MeasureText(Ui::GetFonts().small, rf, rightText);
+        draw->AddText(Ui::GetFonts().small, rf, ImVec2(stageRight - rw, stageTop + px(1)),
+                      fadeStage(IM_COL32(255, 255, 255, 0x9A)), rightText.c_str());
+    };
+
+    if (immersiveTab_ == 0) {
+        // ----- 正在播放：真实频谱 + 真实音质/来源/歌单/播放模式 -----
+        const std::string rightInfo = showQuality
+            ? (localQuality ? "本地 · " + localAudioLabel_
+                            : "在线 · " + qualityNameForId(shownQualityId))
+            : std::string("未在播放");
+        stageHeader("正在播放", rightInfo);
+        const float panelY = stageTop + px(32);
+        const float panelH = px(248);
+        const ImVec2 pMin(stageX, panelY);
+        const ImVec2 pMax(stageX + stageW, panelY + panelH);
+        draw->AddRectFilled(pMin, pMax, fadeStage(IM_COL32(255, 255, 255, 14)), px(20));
+        draw->AddRect(pMin, pMax, fadeStage(IM_COL32(255, 255, 255, 28)), px(20));
+        draw->AddText(Ui::GetFonts().small, px(13), ImVec2(stageX + px(20), panelY + px(16)),
+                      fadeStage(IM_COL32(255, 255, 255, 0xAA)), "实时频谱");
+        const std::string specState = playing_ ? "WASAPI 回环 · 采集中" : "已暂停 · 等待音频";
+        const float stateFont = px(12);
+        draw->AddText(Ui::GetFonts().small, stateFont,
+                      ImVec2(stageX + stageW - px(20) -
+                                 Ui::MeasureText(Ui::GetFonts().small, stateFont, specState),
+                             panelY + px(17)),
+                      fadeStage(IM_COL32(255, 255, 255, 0x8C)), specState.c_str());
+        if (immersiveShowWave_) {
+            static float waveLevel = 0.0f;
+            const float targetLevel = playing_ ? 1.0f : 0.0f;
+            const float levelStep = std::min(1.0f, delta / 0.35f);
+            waveLevel += (targetLevel - waveLevel) * levelStep;
+            const std::array<float, media::AudioSpectrum::kBands> spectrum =
+                media::AudioSpectrum::bands();
+            const int bars = 48;
+            const int bandCount = media::AudioSpectrum::kBands;
+            const float innerPad = px(22);
+            const float areaX = stageX + innerPad;
+            const float areaW = stageW - innerPad * 2;
+            const float gap = px(3);
+            const float barW = (areaW - gap * (float)(bars - 1)) / (float)bars;
+            const float baseY = panelY + panelH - px(26);
+            const float maxH = panelH - px(68);
+            const ImU32 barA = fadeStage(IM_COL32(palette.a[0], palette.a[1], palette.a[2], 255));
+            const ImU32 barB = fadeStage(IM_COL32(palette.b[0], palette.b[1], palette.b[2], 255));
+            draw->AddLine(ImVec2(stageX + px(20), baseY), ImVec2(stageX + stageW - px(20), baseY),
+                          fadeStage(IM_COL32(255, 255, 255, 26)), px(1));
+            for (int i = 0; i < bars; ++i) {
+                const float srcPos = (float)i / (float)(bars - 1) * (float)(bandCount - 1);
+                const int i0 = std::max(0, std::min(bandCount - 1, (int)srcPos));
+                const int i1 = std::min(bandCount - 1, i0 + 1);
+                const float frac = srcPos - (float)i0;
+                float energy = std::clamp(spectrum[(size_t)i0] * (1.0f - frac) +
+                                               spectrum[(size_t)i1] * frac,
+                                           0.0f, 1.0f);
+                energy = std::pow(energy, 0.75f);
+                const float amplitude = 0.04f + 0.96f * energy * waveLevel;
+                const float barH = std::max(px(3), maxH * amplitude);
+                const float bx = areaX + i * (barW + gap);
+                draw->AddRectFilled(ImVec2(bx, baseY - barH), ImVec2(bx + barW, baseY),
+                                    fadeImColor(barB, 0.72f), barW * 0.5f);
+                draw->AddRectFilled(ImVec2(bx, baseY - barH), ImVec2(bx + barW, baseY - barH * 0.42f),
+                                    barA, barW * 0.5f);
             }
-            const bool selected = immersiveBgMode_ == i;
+        } else {
             draw->AddText(Ui::GetFonts().body, px(16),
-                          ImVec2(mMin.x + px(14), rowY + rowH * 0.5f - px(16) * 0.325f),
-                          fade(selected ? IM_COL32(0xEC, 0x41, 0x41, 255)
-                                        : IM_COL32(255, 255, 255, 0xE6)),
-                          kBgLabels[i]);
-            if (selected) {
-                draw->AddCircleFilled(ImVec2(mMin.x + menuW - px(16), rowY + rowH * 0.5f), px(3),
-                                      fade(IM_COL32(0xEC, 0x41, 0x41, 255)));
+                          ImVec2(stageX + px(24), panelY + panelH * 0.5f - px(8)),
+                          fadeStage(IM_COL32(255, 255, 255, 0x99)), "频谱已隐藏（可在「背景」菜单重新显示）");
+        }
+        // 信息卡片
+        const float cardsTop = panelY + panelH + px(18);
+        const float cardGap = px(14);
+        const float cardW = (stageW - cardGap) * 0.5f;
+        const float cardH = px(116);
+        auto card = [&](int col, int row, const std::string& label, const std::string& value,
+                        const std::string& sub) {
+            const float cx = stageX + col * (cardW + cardGap);
+            const float cy = cardsTop + row * (cardH + cardGap);
+            draw->AddRectFilled(ImVec2(cx, cy), ImVec2(cx + cardW, cy + cardH),
+                                fadeStage(IM_COL32(255, 255, 255, 16)), px(18));
+            draw->AddRect(ImVec2(cx, cy), ImVec2(cx + cardW, cy + cardH),
+                          fadeStage(IM_COL32(255, 255, 255, 28)), px(18));
+            draw->AddText(Ui::GetFonts().small, px(12), ImVec2(cx + px(18), cy + px(14)),
+                          fadeStage(IM_COL32(255, 255, 255, 0x96)), label.c_str());
+            ellipsis(value, cardW - px(36), Ui::GetFonts().xl, px(22),
+                     fadeStage(IM_COL32(255, 255, 255, 0xF4)), ImVec2(cx + px(18), cy + px(38)));
+            if (!sub.empty()) {
+                ellipsis(sub, cardW - px(36), Ui::GetFonts().small, px(12),
+                         fadeStage(IM_COL32(255, 255, 255, 0x94)), ImVec2(cx + px(18), cy + px(76)));
             }
-            if (clicked) {
-                immersiveBgMode_ = i;
-                if (i == 1) pickImmersiveImage();
-                immersiveBgMenuOpen_ = false;
+        };
+        const std::string qualityValue =
+            localQuality ? (localCodec.empty() ? std::string("本地文件") : localCodec)
+                         : (showQuality ? qualityNameForId(shownQualityId) : std::string("—"));
+        const std::string qualitySub =
+            localQuality ? "本地文件" : (currentIsOnline_ ? "Bilibili 在线流" : std::string());
+        card(0, 0, "音质", qualityValue, qualitySub);
+        if (localQuality) {
+            card(1, 0, "音频参数", localParams.empty() ? std::string("—") : localParams, localExtra);
+        } else {
+            card(1, 0, "来源", currentIsOnline_ ? std::string("Bilibili 在线") : std::string("—"),
+                 curBvid_.empty() ? std::string() : "BV " + curBvid_);
+        }
+        std::string queueSub;
+        if (!npQueue.empty()) {
+            int qi = -1;
+            for (int i = 0; i < (int)npQueue.size(); ++i) {
+                if (npQueue[(size_t)i]->id == playingSongId_) { qi = i; break; }
+            }
+            queueSub = qi >= 0 ? ("第 " + std::to_string(qi + 1) + " / " + std::to_string(npQueue.size()) + " 首")
+                               : ("共 " + std::to_string(npQueue.size()) + " 首");
+        }
+        card(0, 1, "当前歌单", npPlaylistName, queueSub);
+        card(1, 1, "播放模式", formatModeName(mode_), "音量 " + std::to_string(volume_) + "%");
+    } else if (immersiveTab_ == 1) {
+        // ----- 待播清单 -----
+        const std::string rightInfo = "《" + npPlaylistName + "》· 共 " + std::to_string(npQueue.size()) + " 首";
+        stageHeader("待播清单", rightInfo);
+        const float listY = stageTop + px(34);
+        const float listW = stageW;
+        const float listH = stageBottom - listY;
+        ImGui::SetCursorScreenPos(ImVec2(stageX, listY));
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, 0));
+        ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, px(6));
+        if (ImGui::BeginChild("##np_queue", ImVec2(listW, listH), false, ImGuiWindowFlags_NoBackground)) {
+            ImDrawList* ld = ImGui::GetWindowDrawList();
+            const float rowH = px(52);
+            const float rowW = listW - px(12);
+            if (npQueue.empty()) {
+                ld->AddText(Ui::GetFonts().body, px(15), ImVec2(stageX + px(4), listY + px(8)),
+                            fadeStage(IM_COL32(255, 255, 255, 0x99)), "这个歌单还没有歌曲");
+            }
+            for (int i = 0; i < (int)npQueue.size(); ++i) {
+                const StoredSong* song = npQueue[(size_t)i];
+                ImGui::PushID(i);
+                ImGui::SetNextItemAllowOverlap();
+                const bool rawClicked = ImGui::InvisibleButton("##np_row", ImVec2(rowW, rowH));
+                const bool hovered = stageInteractive && ImGui::IsItemHovered();
+                ImGui::PopID();
+                if (hovered) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                const ImVec2 rp = ImGui::GetItemRectMin();
+                const bool current = hasCurrent && song->id == playingSongId_;
+                if (hovered || current) {
+                    ld->AddRectFilled(rp, ImVec2(rp.x + rowW, rp.y + rowH - px(4)),
+                                      current ? fadeStage(IM_COL32(palette.a[0], palette.a[1], palette.a[2], 58))
+                                              : fadeStage(IM_COL32(255, 255, 255, 20)),
+                                      px(12));
+                }
+                if (current) {
+                    ld->AddText(Ui::GetFonts().body, px(17),
+                                ImVec2(rp.x + px(11), rp.y + (rowH - px(4)) * 0.5f - px(17) * 0.5f - px(3)),
+                                accentStage, Icons::Utf8(Icons::GraphicEq).c_str());
+                } else {
+                    const std::string num = std::to_string(i + 1);
+                    const float nf = px(13);
+                    ld->AddText(Ui::GetFonts().small, nf,
+                                ImVec2(rp.x + px(16), rp.y + (rowH - nf) * 0.5f - px(2)),
+                                fadeStage(IM_COL32(255, 255, 255, 0x80)), num.c_str());
+                }
+                const float textW = rowW - px(44) - px(80);
+                ellipsis(song->title, textW, Ui::GetFonts().body, px(16),
+                         fadeStage(current ? IM_COL32(255, 255, 255, 255) : IM_COL32(255, 255, 255, 236)),
+                         ImVec2(rp.x + px(44), rp.y + px(5)));
+                ellipsis(song->artist.empty() ? std::string("未知UP主") : song->artist, textW,
+                         Ui::GetFonts().small, px(12), fadeStage(IM_COL32(255, 255, 255, 0x90)),
+                         ImVec2(rp.x + px(44), rp.y + px(27)));
+                const std::string durText = formatMs((double)song->durationMs);
+                const float df = px(13);
+                ld->AddText(Ui::GetFonts().small, df,
+                            ImVec2(rp.x + rowW - px(10) - Ui::MeasureText(Ui::GetFonts().small, df, durText),
+                                   rp.y + (rowH - df) * 0.5f - px(2)),
+                            fadeStage(IM_COL32(255, 255, 255, 0x96)), durText.c_str());
+                if (stageInteractive && rawClicked) playSongFromUser(song->id);
             }
         }
-        const float dividerY = mMin.y + px(6) + rowH * 3;
-        draw->AddLine(ImVec2(mMin.x, dividerY), ImVec2(mMin.x + menuW, dividerY),
-                      fade(IM_COL32(255, 255, 255, 0x33)), 1.0f);
-        const float waveRowY = dividerY + px(1);
-        ImGui::SetCursorScreenPos(ImVec2(mMin.x, waveRowY));
-        ImGui::PushID("wave_row");
-        const bool waveClicked = ImGui::InvisibleButton("##wave_row", ImVec2(menuW, rowH));
-        const bool waveHovered = ImGui::IsItemHovered();
-        ImGui::PopID();
-        if (waveHovered) {
-            draw->AddRectFilled(ImVec2(mMin.x, waveRowY), ImVec2(mMin.x + menuW, waveRowY + rowH),
-                                fade(IM_COL32(255, 255, 255, 0x14)));
-            ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        ImGui::EndChild();
+        ImGui::PopStyleVar(3);
+        ImGui::PopStyleColor();
+    } else {
+        // ----- 歌曲信息：全部来自真实元数据 -----
+        const bool isLocalFile = npSong != nullptr && !npSong->localPath.empty();
+        const std::string sourceText =
+            !hasCurrent ? std::string("未在播放") : (isLocalFile ? "本地文件" : "Bilibili 在线");
+        stageHeader("歌曲信息", sourceText);
+        const float cardX = stageX;
+        const float cardY = stageTop + px(32);
+        const float cardW = stageW;
+        const float maxCardH = stageBottom - cardY;
+        struct InfoRow {
+            std::string label;
+            std::string value;
+        };
+        std::vector<InfoRow> rows;
+        rows.push_back({"曲目", currentTitle});
+        rows.push_back({"歌手 / UP 主", currentArtist});
+        std::string durationText = formatMs(durationMs_);
+        if (durationMs_ <= 0.0 && npSong != nullptr && npSong->durationMs > 0)
+            durationText = formatMs((double)npSong->durationMs);
+        rows.push_back({"时长", durationText});
+        rows.push_back({"来源", !hasCurrent ? "—" : (isLocalFile ? "本地文件" : "Bilibili 在线")});
+        std::string qualityText = "—";
+        if (showQuality) qualityText = localQuality ? (localCodec.empty() ? localAudioLabel_ : localCodec)
+                                                   : qualityNameForId(shownQualityId);
+        rows.push_back({"当前音质", qualityText});
+        std::string detailText = "—";
+        if (localQuality) {
+            detailText = localParams;
+            if (!localExtra.empty()) detailText += (detailText.empty() ? "" : " · ") + localExtra;
+        } else if (currentIsOnline_) {
+            detailText = "在线音质档位 · " + qualityNameForId(shownQualityId);
         }
-        draw->AddText(Ui::GetFonts().body, px(16),
-                      ImVec2(mMin.x + px(14), waveRowY + rowH * 0.5f - px(16) * 0.325f),
-                      fade(IM_COL32(255, 255, 255, 0xE6)),
-                      immersiveShowWave_ ? "隐藏律动线条" : "显示律动线条");
-        if (waveClicked) {
-            immersiveShowWave_ = !immersiveShowWave_;
-            immersiveBgMenuOpen_ = false;
+        rows.push_back({"音质详情", detailText});
+        rows.push_back({"所属歌单", npPlaylistName});
+        rows.push_back({"播放模式", formatModeName(mode_)});
+        if (isLocalFile) rows.push_back({"本地文件", npSong->localPath});
+        else if (!curBvid_.empty()) rows.push_back({"BV 号", curBvid_});
+        const int rowCount = (int)rows.size();
+        float rowH = px(54);
+        if (px(24) + (float)rowCount * rowH > maxCardH)
+            rowH = (maxCardH - px(24)) / (float)std::max(1, rowCount);
+        const float cardH = px(24) + (float)rowCount * rowH;
+        draw->AddRectFilled(ImVec2(cardX, cardY), ImVec2(cardX + cardW, cardY + cardH),
+                            fadeStage(IM_COL32(255, 255, 255, 14)), px(20));
+        draw->AddRect(ImVec2(cardX, cardY), ImVec2(cardX + cardW, cardY + cardH),
+                      fadeStage(IM_COL32(255, 255, 255, 28)), px(20));
+        const float labelX = cardX + px(22);
+        const float valueX = cardX + px(150);
+        const float valueW = cardW - px(150) - px(22);
+        for (int i = 0; i < rowCount; ++i) {
+            const float ry = cardY + px(12) + (float)i * rowH;
+            if (i > 0) {
+                draw->AddLine(ImVec2(cardX + px(20), ry), ImVec2(cardX + cardW - px(20), ry),
+                              fadeStage(IM_COL32(255, 255, 255, 20)), px(1));
+            }
+            const float lf = px(13);
+            draw->AddText(Ui::GetFonts().small, lf, ImVec2(labelX, ry + (rowH - lf) * 0.5f),
+                          fadeStage(IM_COL32(255, 255, 255, 0x96)), rows[(size_t)i].label.c_str());
+            const float vf = px(15);
+            ellipsis(rows[(size_t)i].value, valueW, Ui::GetFonts().body, vf,
+                     fadeStage(IM_COL32(255, 255, 255, 0xEC)), ImVec2(valueX, ry + (rowH - vf) * 0.5f));
         }
     }
 
-    // ---------------- 输出设备弹窗（沉浸模式） ----------------
-    // 只在按钮点下的那一帧请求打开，之后交给 ImGui 自己管理；
-    // 否则每帧 OpenPopup 会让 Esc / 点外部都关不掉。
+    }
+
+    // ---------------- 沉浸设置弹层（顶部齿轮） ----------------
+    if (immersiveSettingsRequested_) {
+        ImGui::OpenPopup("沉浸设置");
+        immersiveSettingsRequested_ = false;
+    }
+    const float settingsPopupX = std::min(width - 146.0f, settingsBtnX + btnSize * 0.5f);
+    ImGui::SetNextWindowPos(ImVec2(settingsPopupX, btnY + btnSize + px(8)), ImGuiCond_Always,
+                            ImVec2(0.5f, 0.0f));
+    ImGui::SetNextWindowSizeConstraints(ImVec2(280.0f, 0.0f), ImVec2(280.0f, 1000.0f));
+    ImGui::PushStyleColor(ImGuiCol_Text, Ui::Vec4(Ui::Colors::Text));
+    ImGui::PushStyleColor(ImGuiCol_TextDisabled, Ui::Vec4(Ui::Colors::Text2));
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, Ui::Vec4(Ui::Colors::Dialog));
+    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1.0f, 1.0f, 1.0f, 0.20f));
+    ImGui::PushStyleColor(ImGuiCol_FrameBg, Ui::Vec4(Ui::Colors::Hover));
+    ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, Ui::Vec4(Ui::Colors::Active));
+    ImGui::PushStyleColor(ImGuiCol_FrameBgActive, Ui::Vec4(Ui::Colors::Active));
+    ImGui::PushStyleColor(ImGuiCol_CheckMark, Ui::Vec4(Ui::Colors::Brand));
+    ImGui::PushStyleColor(ImGuiCol_Button, Ui::Vec4(Ui::Colors::Hover));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, Ui::Vec4(Ui::Colors::Active));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, Ui::Vec4(Ui::Colors::Active));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(16.0f, 14.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, 14.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 1.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 6.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(10.0f, 10.0f));
+    const bool settingsPopupVisible = ImGui::BeginPopup("沉浸设置");
+    if (settingsPopupVisible != immersiveSettingsPopupVisible_) {
+        immersiveSettingsPopupVisible_ = settingsPopupVisible;
+        if (settingsPopupVisible) {
+            const ImVec2 ps = ImGui::GetWindowSize();
+            AppLog::info("App", "沉浸设置：弹层已打开，尺寸 " + std::to_string((int)ps.x) + "x" +
+                                     std::to_string((int)ps.y));
+        } else {
+            AppLog::info("App", "沉浸设置：弹层已关闭");
+        }
+    }
+    if (settingsPopupVisible) {
+        ImGui::PushFont(Ui::GetFonts().body);
+        ImGui::TextUnformatted("沉浸设置");
+        ImGui::PopFont();
+        ImGui::PushFont(Ui::GetFonts().small);
+        ImGui::TextDisabled("无操作 5 秒后");
+        ImGui::PopFont();
+        ImGui::Spacing();
+        if (ImGui::Checkbox("保留右侧卡片", &immersiveKeepRight_)) {
+            bili_.setSetting("ui.immersive_keep_right", immersiveKeepRight_ ? "1" : "0");
+        }
+        if (ImGui::Checkbox("空闲时不居中", &immersiveNoCenter_)) {
+            bili_.setSetting("ui.immersive_no_center", immersiveNoCenter_ ? "1" : "0");
+        }
+        ImGui::PushFont(Ui::GetFonts().small);
+        if (immersiveKeepRight_) {
+            ImGui::TextDisabled("右侧卡片常驻，仅顶部栏渐隐");
+        } else if (immersiveNoCenter_) {
+            ImGui::TextDisabled("播放器留左侧，其余渐隐");
+        } else {
+            ImGui::TextDisabled("仅保留左侧播放器并缓慢居中");
+        }
+        ImGui::PopFont();
+        if (!ImGui::GetIO().WantTextInput && ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
+    ImGui::PopStyleVar(5);
+    ImGui::PopStyleColor(11);
+
+    // ---------------- 输出设备弹窗（正在播放页） ----------------
     if (immersiveDeviceDialogRequested_) {
-        ImGui::OpenPopup("沉浸输出设备");
+        ImGui::OpenPopup("正在播放 · 输出设备");
         immersiveDeviceDialogRequested_ = false;
     }
     ImGui::SetNextWindowPos(ImVec2(width * 0.5f, slideOffset + height * 0.5f), ImGuiCond_Always,
                             ImVec2(0.5f, 0.5f));
-    // 样式：圆角 + 内边距 + 深色面板，和沉浸界面其它弹层统一
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, px(16));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(px(22), px(18)));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, px(8));
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(px(10), px(9)));
     ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, px(10));
-    ImGui::PushStyleColor(ImGuiCol_PopupBg, ImVec4(0.09f, 0.09f, 0.11f, 0.98f));
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.05f, 0.05f, 0.07f, 1.0f));
-    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1.0f, 1.0f, 1.0f, 0.10f));
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, Ui::Vec4(Ui::Colors::Dialog));
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(1.0f, 1.0f, 1.0f, 0.045f));
+    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1.0f, 1.0f, 1.0f, 0.18f));
     ImGui::PushFont(Ui::GetFonts().body);
-    if (ImGui::BeginPopupModal("沉浸输出设备", nullptr,
+    if (ImGui::BeginPopupModal("正在播放 · 输出设备", nullptr,
                                ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar)) {
         ImGui::TextUnformatted("音频输出设备");
         ImGui::PushFont(Ui::GetFonts().small);
@@ -1917,7 +3341,7 @@ void App::drawImmersive() {
         ImGui::PopFont();
         ImGui::Spacing();
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(px(10), px(8)));
-        ImGui::BeginChild("##imm_output_list", ImVec2(px(430), px(230)), ImGuiChildFlags_Borders);
+        ImGui::BeginChild("##np_output_list", ImVec2(px(430), px(230)), ImGuiChildFlags_Borders);
         const bool defaultSelected = selectedOutputDeviceId_.empty();
         if (defaultSelected) {
             ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(Ui::Colors::Brand));
@@ -1938,12 +3362,11 @@ void App::drawImmersive() {
             ImGui::TextDisabled("还没有枚举到设备（先播放一首歌，或点「刷新」）");
         }
         ImGui::EndChild();
-        ImGui::PopStyleVar();  // WindowPadding
+        ImGui::PopStyleVar();
         ImGui::Spacing();
         if (ImGui::Button("刷新", ImVec2(px(120), px(34)))) refreshOutputDevices();
         ImGui::SameLine();
         if (ImGui::Button("关闭", ImVec2(px(120), px(34)))) {
-            immersiveDeviceDialogRequested_ = false;
             ImGui::CloseCurrentPopup();
         }
         ImGui::EndPopup();
@@ -1952,153 +3375,11 @@ void App::drawImmersive() {
     ImGui::PopStyleColor(3);
     ImGui::PopStyleVar(6);
 
-    // ---------------- 主内容 ----------------
-    const float coverSize = px(260);
-    const float coverY = slideOffset + height * 0.16f;
-    coverImage(currentTitle, width * 0.5f - coverSize * 0.5f, coverY, coverSize, px(20));
+    // 背景快速选择（平铺工具条 / 设置入口共用）
+    drawBackgroundPanel();
 
-    float textY = coverY + coverSize + px(34);
-    const std::string& titleShown = currentTitle;
-    const float titleLimit = std::min(px(800), width - px(96));
-    const float titleWidth = Ui::MeasureRichText(Ui::GetFonts().xl, px(30), titleShown);
-    if (titleWidth <= titleLimit) {
-        Ui::DrawRichText(Ui::GetFonts().xl, px(30),
-                         ImVec2(width * 0.5f - titleWidth * 0.5f, textY),
-                         fade(IM_COL32(255, 255, 255, 255)), titleShown);
-    } else {
-        Ui::TextEllipsis(titleShown, titleLimit, Ui::GetFonts().xl, IM_COL32(255, 255, 255, 255),
-                         ImVec2(width * 0.5f - titleLimit * 0.5f, textY));
-    }
-    textY += px(40);
-    const std::string& artistShown = currentArtist;
-    const float artistWidth = Ui::MeasureRichText(Ui::GetFonts().body, px(18), artistShown);
-    Ui::DrawRichText(Ui::GetFonts().body, px(18),
-                     ImVec2(width * 0.5f - artistWidth * 0.5f, textY),
-                     fade(IM_COL32(255, 255, 255, 0xB3)), artistShown);
-
-    // 进度条
-    const float progressY = textY + px(52);
-    const float progressWidth = px(560);
-    static bool immersiveSeeking = false;
-    static float immersiveSeekDraft = 0.0f;
-    const float ratio = durationMs_ > 0.0 ? (float)(positionMs_ / durationMs_) : 0.0f;
-    float sliderValue = immersiveSeeking ? immersiveSeekDraft
-                                         : (ratio < 0.0f ? 0.0f : (ratio > 1.0f ? 1.0f : ratio));
-    bool seekChanged = false;
-    const bool seekFinished =
-        slider("##immerse_seek", width * 0.5f - progressWidth * 0.5f, progressY, progressWidth,
-               &sliderValue, px(4), &seekChanged);
-    if (seekChanged) {
-        immersiveSeeking = true;
-        immersiveSeekDraft = sliderValue;
-    }
-    if (seekFinished) {
-        immersiveSeeking = false;
-        if (durationMs_ > 0.0) {
-            const double target = sliderValue * durationMs_;
-            const int seekResult = engine_.seekMs((int64_t)target);
-            AppLog::info("App", "seek（沉浸模式）-> " + std::to_string((int)target) +
-                                    " ms rc=" + std::to_string(seekResult));
-            if (seekResult >= 0) requestSeekPreview(target);
-        }
-    }
-    auto formatMs = [](double ms) {
-        const int64_t total = (int64_t)((ms < 0.0 ? 0.0 : ms) / 1000.0);
-        char buffer[32];
-        std::snprintf(buffer, sizeof(buffer), "%lld:%02lld", (long long)(total / 60),
-                      (long long)(total % 60));
-        return std::string(buffer);
-    };
-    const double shownPosition = immersiveSeeking ? immersiveSeekDraft * durationMs_ : positionMs_;
-    const float timeRowY = progressY + px(26);
-    draw->AddText(Ui::GetFonts().small, px(15),
-                  ImVec2(width * 0.5f - progressWidth * 0.5f, timeRowY),
-                  fade(IM_COL32(255, 255, 255, 0xCC)),
-                  (formatMs(shownPosition) + " / " + formatMs(durationMs_)).c_str());
-    const uint64_t nowTick = GetTickCount64();
-    const uint64_t listenedMs = nowTick > immersiveEnteredTick_ ? nowTick - immersiveEnteredTick_ : 0;
-    const std::time_t enteredSystemTime = nowTime - (std::time_t)(listenedMs / 1000);
-    std::tm enteredTm{};
-    localtime_s(&enteredTm, &enteredSystemTime);
-    char enteredText[64];
-    if (listenedMs < 60000) {
-        std::snprintf(enteredText, sizeof(enteredText), "%02d:%02d 进入 · 已听 %d 秒",
-                      enteredTm.tm_hour, enteredTm.tm_min, (int)(listenedMs / 1000));
-    } else {
-        std::snprintf(enteredText, sizeof(enteredText), "%02d:%02d 进入 · 已听 %d 分钟",
-                      enteredTm.tm_hour, enteredTm.tm_min, (int)(listenedMs / 60000));
-    }
-    const float enteredWidth = Ui::MeasureText(Ui::GetFonts().small, px(15), enteredText);
-    draw->AddText(Ui::GetFonts().small, px(15),
-                  ImVec2(width * 0.5f + progressWidth * 0.5f - enteredWidth, timeRowY),
-                  fade(IM_COL32(255, 255, 255, 0x99)), enteredText);
-
-    // 播放控制
-    const float controlsCenterY = timeRowY + px(48);
-    const float playSize = px(58);
-    if (roundButton("immerse_prev", Icons::SkipPrevious, width * 0.5f - px(29) - px(16) - px(56),
-                    controlsCenterY - px(28), px(56), px(26), false, IM_COL32(0, 0, 0, 0))) {
-        playPrevious();
-    }
-    if (playButton("immerse_play", width * 0.5f, controlsCenterY, playSize)) togglePlayback();
-    if (roundButton("immerse_next", Icons::SkipNext, width * 0.5f + px(29) + px(16),
-                    controlsCenterY - px(28), px(56), px(26), false, IM_COL32(0, 0, 0, 0))) {
-        playNext();
-    }
-
-    const float tipY = controlsCenterY + playSize * 0.5f + px(10);
-    if (!immersiveModeTip_.empty() && GetTickCount64() < immersiveModeTipUntil_) {
-        const float tipWidth = Ui::MeasureText(Ui::GetFonts().small, px(14), immersiveModeTip_);
-        draw->AddText(Ui::GetFonts().small, px(14),
-                      ImVec2(width * 0.5f - tipWidth * 0.5f, tipY),
-                      fade(IM_COL32(255, 255, 255, 0x99)), immersiveModeTip_.c_str());
-    }
-
-    // ---------------- 底部律动线条 ----------------
-    if (immersiveShowWave_) {
-        // 真实频谱：WASAPI loopback + FFT（media::AudioSpectrum）
-        static float waveLevel = 0.0f;
-        const float targetLevel = playing_ ? 1.0f : 0.0f;
-        const float levelStep = std::min(1.0f, delta / 0.7f);  // ~700ms 过渡
-        waveLevel += (targetLevel - waveLevel) * levelStep;
-        const std::array<float, media::AudioSpectrum::kBands> spectrum =
-            media::AudioSpectrum::bands();
-        const int bars = 56;
-        const int bandCount = media::AudioSpectrum::kBands;
-        const float gap = px(3);
-        const float areaWidth = std::min(px(700), width * 0.7f);
-        const float barWidth = (areaWidth - gap * (bars - 1)) / (float)bars;
-        const float left = (width - areaWidth) * 0.5f;
-        const float waveHeight = px(90);
-        const float waveBottom = slideOffset + height - px(26);
-        for (int i = 0; i < bars; ++i) {
-            const float srcPos = (float)i / (float)(bars - 1) * (float)(bandCount - 1);
-            const int i0 = std::max(0, std::min(bandCount - 1, (int)srcPos));
-            const int i1 = std::min(bandCount - 1, i0 + 1);
-            const float frac = srcPos - (float)i0;
-            const float energy =
-                std::clamp(spectrum[(size_t)i0] * (1.0f - frac) + spectrum[(size_t)i1] * frac, 0.0f,
-                           1.0f);
-            const float amplitude = 0.06f + 0.94f * energy * waveLevel;
-            const float barH = std::max(px(1), waveHeight * amplitude);
-            const float x = left + i * (barWidth + gap);
-            draw->AddRectFilled(ImVec2(x, waveBottom - barH), ImVec2(x + barWidth, waveBottom),
-                                fadeImColor(IM_COL32(0xEC, 0x41, 0x41, 255),
-                                            0.30f + 0.60f * amplitude),
-                                barWidth * 0.5f);
-        }
-    }
-
-    // 滚轮微调音量：只在鼠标位于音量按钮 / 弹出音量条 / 悬停桥内时生效
-    // （之前沉浸界面任意位置滚轮都会改音量，用户反馈误触）
-    if (io.MouseWheel != 0.0f && hoveringVolume) {
-        const int next = std::max(0, std::min(100, volume_ + (int)std::lround(io.MouseWheel)));
-        if (next != volume_) {
-            volume_ = next;
-            engine_.setVolume(volume_);
-            bili_.setSetting("desktop.volume", std::to_string(volume_));
-        }
-    }
+    // 壁纸库选择器（主界面与正在播放页共用同一个模态框）
+    drawWePicker();
 
     // 鼠标空闲 3 秒隐藏光标
     static ImVec2 lastMousePos(-1.0f, -1.0f);
@@ -2107,10 +3388,9 @@ void App::drawImmersive() {
         lastMousePos = io.MousePos;
         lastMouseMoveTime = ImGui::GetTime();
     }
-    if (ImGui::GetTime() - lastMouseMoveTime > 3.0) {
+    if (ImGui::GetTime() - lastMouseMoveTime > 3.0 && !ImGui::IsPopupOpen("正在播放 · 输出设备")) {
         ImGui::SetMouseCursor(ImGuiMouseCursor_None);
     }
-
 }
 
 void App::togglePlayback() {
@@ -2296,9 +3576,37 @@ void App::pollAsync() {
         events.swap(asyncEvents_);
     }
     for (const AsyncEvent& event : events) {
+        if (event.kind == AsyncEvent::Kind::LinkResolve) {
+            if (event.token != linkResolveSeq_) continue;  // 弹窗已重新打开，丢弃过期结果
+            if (!event.ok) {
+                linkDialogHint_ = "短链解析失败：" + (event.message.empty() ? "无法获取跳转地址" : event.message) +
+                                  "，可在浏览器打开短链后复制完整视频链接";
+                linkDialogHintError_ = true;
+                setStatus("短链解析失败：" + event.message, true);
+                continue;
+            }
+            const bool untouched = !linkAutoText_.empty() && linkAutoText_ == linkInput_;
+            if (untouched) {
+                std::snprintf(linkInput_, sizeof(linkInput_), "%s", event.bvid.c_str());
+                linkAutoText_ = event.bvid;
+                linkDialogHint_ = "已从剪贴板短链解析出 " + event.bvid + "，可直接播放或添加到歌单";
+            } else {
+                linkDialogHint_ = "剪贴板短链对应 " + event.bvid + "（已保留你手动修改的输入）";
+            }
+            linkDialogHintError_ = false;
+            setStatus("已识别剪贴板短链：" + event.bvid);
+            continue;
+        }
         if (event.kind == AsyncEvent::Kind::ImportProgress) {
             importProgressText_ = event.progressText;
             setStatus(event.progressText);
+            continue;
+        }
+        if (event.kind == AsyncEvent::Kind::LocalDurations) {
+            const int changed = store_.setSongDurations(event.durations);
+            if (changed > 0) {
+                AppLog::info("App", "本地音乐时长回填完成：" + std::to_string(changed) + " 首");
+            }
             continue;
         }
         if (event.kind == AsyncEvent::Kind::CacheReady) {
@@ -2451,6 +3759,7 @@ void App::pollAsync() {
             continue;
         }
         engine_.setVolume(volume_);
+        clearLocalAudioBadge();
         if (event.kind == AsyncEvent::Kind::BvPlay) playingSongId_ = -1;
         if (event.kind == AsyncEvent::Kind::Play) pendingSongId_ = -1;
         playingTitle_ = event.title;
@@ -2894,6 +4203,7 @@ void App::handleCacheReady(const AsyncEvent& event) {
             if (position > 0.5 && durationMs_ > 0.0) engine_.seekMs((int64_t)position);
             if (!wasPlaying) engine_.pause();
             currentIsOnline_ = false;
+            setLocalAudioBadge(path, true, expectedMs);
             curStreamUrl_.clear();
             curBackups_.clear();
             stallWatchStartTick_ = 0;
@@ -3062,11 +4372,17 @@ void App::scanLocalMusic() {
     setStatus("正在扫描本地音乐（→ " + targetTitle + "）…");
     std::thread([this, folder, targetId]() {
         std::vector<std::string> files = scanAudioFiles(folder);
+        std::vector<long long> durations;
+        durations.reserve(files.size());
+        for (const std::string& path : files) {
+            durations.push_back(media::probeLocalAudioFile(utf8ToWide(path)).durationMs);
+        }
         AsyncEvent event;
         event.kind = AsyncEvent::Kind::LocalScanDone;
         event.ok = true;
         event.songId = targetId;  // 复用为「目标歌单 id」
         event.localPaths = std::move(files);
+        event.localDurations = std::move(durations);
         postAsync(std::move(event));
     }).detach();
 }
@@ -3094,12 +4410,14 @@ void App::finishLocalScan(const AsyncEvent& event) {
     }
     std::vector<StoredSong> songs;
     songs.reserve(event.localPaths.size());
-    for (const std::string& path : event.localPaths) {
+    for (size_t i = 0; i < event.localPaths.size(); ++i) {
+        const std::string& path = event.localPaths[i];
         const std::filesystem::path filePath = pathFromUtf8(path);
         StoredSong song;
         song.title = pathToUtf8(filePath.stem());
         song.artist = pathToUtf8(filePath.parent_path().filename());
         song.localPath = path;
+        if (i < event.localDurations.size()) song.durationMs = event.localDurations[i];
         songs.push_back(std::move(song));
     }
     pushUndo("扫描本地音乐");
@@ -3118,6 +4436,26 @@ void App::finishLocalScan(const AsyncEvent& event) {
                             "，新增 " + std::to_string(added));
 }
 
+void App::backfillLocalDurations() {
+    std::vector<std::pair<long long, std::string>> targets;
+    for (const StoredSong& song : store_.songs()) {
+        if (song.localPath.empty() || song.durationMs > 0) continue;
+        targets.emplace_back(song.id, song.localPath);
+    }
+    if (targets.empty()) return;
+    AppLog::info("App", "本地音乐时长回填：待解析 " + std::to_string(targets.size()) + " 首");
+    std::thread([this, targets]() {
+        AsyncEvent event;
+        event.kind = AsyncEvent::Kind::LocalDurations;
+        event.ok = true;
+        for (const auto& item : targets) {
+            const long long ms = media::probeLocalAudioFile(utf8ToWide(item.second)).durationMs;
+            if (ms > 0) event.durations.emplace_back(item.first, ms);
+        }
+        postAsync(std::move(event));
+    }).detach();
+}
+
 void App::finishDownload(const AsyncEvent& event) {
     if (!event.ok) {
         setStatus("下载失败：" + event.message, true);
@@ -3134,6 +4472,9 @@ void App::finishDownload(const AsyncEvent& event) {
 void App::drawM3Dialogs() {
     const ImVec2 display = ImGui::GetIO().DisplaySize;
     const ImVec2 center(display.x * 0.5f, display.y * 0.5f);
+    // 玻璃弹窗：提高次要文字对比度，使用细高光边线（标题栏已随主题透明）
+    ImGui::PushStyleColor(ImGuiCol_TextDisabled, Ui::Vec4(Ui::Colors::Text2));
+    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1.0f, 1.0f, 1.0f, 0.20f));
 
     // ---- 新建 / 重命名歌单 ----
     if (nameDialogRequested_) ImGui::OpenPopup("歌单名称");
@@ -3220,9 +4561,9 @@ void App::drawM3Dialogs() {
     if (ImGui::BeginPopupModal("导入歌单", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
         if (!importSourceDialogRequested_) ImGui::CloseCurrentPopup();
         // 这个弹窗里的按钮不用品牌红：比对话框底色（#202024）略淡一档的灰，更接近菜单项
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.165f, 0.165f, 0.192f, 1.0f));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.208f, 0.208f, 0.235f, 1.0f));
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.235f, 0.235f, 0.267f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_Button, Ui::Vec4(Ui::Colors::Hover));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, Ui::Vec4(Ui::Colors::Active));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, Ui::Vec4(Ui::Colors::Active));
         ImGui::TextUnformatted("选择要导入的来源：");
         ImGui::Spacing();
         if (ImGui::Button("收藏夹", ImVec2(150.0f, 36.0f))) {
@@ -3283,9 +4624,9 @@ void App::drawM3Dialogs() {
         ImGui::SetNextItemWidth(520.0f);
         ImGui::InputText("##share_link_input", shareLinkInput_, sizeof(shareLinkInput_));
         ImGui::Spacing();
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.165f, 0.165f, 0.192f, 1.0f));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.208f, 0.208f, 0.235f, 1.0f));
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.235f, 0.235f, 0.267f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_Button, Ui::Vec4(Ui::Colors::Hover));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, Ui::Vec4(Ui::Colors::Active));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, Ui::Vec4(Ui::Colors::Active));
         if (ImGui::Button("导入", ImVec2(150.0f, 34.0f))) {
             shareLinkImportDialogRequested_ = false;
             ImGui::CloseCurrentPopup();
@@ -3641,6 +4982,146 @@ void App::drawM3Dialogs() {
         ImGui::EndPopup();
     }
 
+    // ---- 游戏内放歌（虚拟麦克风 BILIMUSIC）----
+    if (gameVoiceDialogRequested_) ImGui::OpenPopup("游戏内放歌");
+    ImGui::SetNextWindowPos(center, ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("游戏内放歌", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        if (!gameVoiceDialogRequested_) ImGui::CloseCurrentPopup();
+        refreshGameVoiceState(false);
+        // 主体放进限高滚动区，底部操作按钮固定在滚动区外：窗口较矮或选了“主麦+音乐”时也不会被截掉。
+        const float voiceBodyHeight =
+            std::min(500.0f, std::max(240.0f, ImGui::GetIO().DisplaySize.y - 220.0f));
+        ImGui::BeginChild("##gamevoice_scroll", ImVec2(620.0f, voiceBodyHeight), ImGuiChildFlags_None, 0);
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 596.0f);
+        ImGui::TextWrapped("把 BiliMusic 的音乐（以及可选的主麦声音）混成一个虚拟麦克风，队友在无畏契约 / QQ / 微信通话里就能听到。");
+        ImGui::Spacing();
+        const bool cableReady = gameVoiceCable_.renderPresent && gameVoiceCable_.capturePresent;
+        if (!cableReady) {
+            ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.35f, 1.0f), "未检测到 VB-CABLE 虚拟声卡");
+            ImGui::TextWrapped("BiliMusic 需要 VB-CABLE 提供虚拟声卡：音乐与主麦由 BiliMusic 自己混音，再通过它交给游戏。首次安装驱动需要管理员授权，装完需要重启电脑。");
+            ImGui::Spacing();
+            if (ImGui::Button("安装 VB-CABLE 虚拟声卡…", ImVec2(240.0f, 34.0f))) launchVirtualCableInstaller();
+            ImGui::SameLine();
+            if (ImGui::Button("刷新状态", ImVec2(110.0f, 34.0f))) refreshGameVoiceState(true);
+        } else {
+            const bool named = gameVoiceCable_.captureName.find("BILIMUSIC") != std::string::npos;
+            ImGui::TextColored(ImVec4(0.52f, 0.86f, 0.60f, 1.0f), "虚拟声卡就绪");
+            ImGui::TextDisabled("播放端点：%s", Ui::DisplayText(gameVoiceCable_.renderName).c_str());
+            if (named) {
+                ImGui::TextDisabled("虚拟麦克风：%s", Ui::DisplayText(gameVoiceCable_.captureName).c_str());
+            } else {
+                ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.35f, 1.0f), "虚拟麦克风当前名称：%s", Ui::DisplayText(gameVoiceCable_.captureName).c_str());
+                ImGui::TextWrapped("建议改名为 BILIMUSIC，方便在游戏 / QQ / 微信的麦克风列表里一眼认出。改名只影响这个虚拟麦克风的显示名，不影响 VB-CABLE 本体。");
+                if (ImGui::Button("把虚拟麦克风改名为 BILIMUSIC…", ImVec2(290.0f, 32.0f))) renameVirtualMicToBilimusic();
+                ImGui::SameLine();
+                ImGui::TextDisabled("需要管理员授权");
+            }
+        }
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::Spacing();
+        ImGui::BeginDisabled(!cableReady && !gameVoiceEnabled_);
+        if (ImGui::Button(gameVoiceEnabled_ ? "关闭游戏内放歌" : "开启游戏内放歌", ImVec2(200.0f, 36.0f))) {
+            setGameVoiceEnabled(!gameVoiceEnabled_);
+        }
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (gameVoiceEnabled_) {
+            ImGui::TextColored(ImVec4(0.52f, 0.86f, 0.60f, 1.0f), "正在输出（虚拟麦克风 BILIMUSIC）");
+        } else {
+            ImGui::TextDisabled(cableReady ? "当前未开启" : "需要先安装虚拟声卡");
+        }
+        ImGui::Spacing();
+        int mode = gameVoiceMixMic_ ? 1 : 0;
+        ImGui::RadioButton("只放歌：队友只听到音乐（不打开主麦）", &mode, 0);
+        ImGui::RadioButton("主麦 + 音乐：队友同时听到你说话和音乐", &mode, 1);
+        if ((mode == 1) != gameVoiceMixMic_) {
+            gameVoiceMixMic_ = (mode == 1);
+            bili_.setSetting("gameVoice.mixMic", gameVoiceMixMic_ ? "1" : "0");
+            if (gameVoiceEnabled_) reconfigureGameVoice();
+        }
+        if (gameVoiceMixMic_) {
+            std::string currentLabel = "系统默认麦克风（通信设备）";
+            if (!gameVoiceMicDevice_.empty()) {
+                bool found = false;
+                for (const auto& dev : gameVoiceMics_) {
+                    if (dev.id == gameVoiceMicDevice_) { currentLabel = dev.name; found = true; break; }
+                }
+                if (!found) currentLabel = "已保存的麦克风（当前不可用）";
+            }
+            ImGui::SetNextItemWidth(420.0f);
+            if (ImGui::BeginCombo("主麦克风", Ui::DisplayText(currentLabel).c_str())) {
+                bool changed = false;
+                std::string chosen = gameVoiceMicDevice_;
+                if (ImGui::Selectable("系统默认麦克风（通信设备）", gameVoiceMicDevice_.empty())) {
+                    chosen.clear();
+                    changed = true;
+                }
+                for (const auto& dev : gameVoiceMics_) {
+                    const std::string label = Ui::DisplayText(dev.name) + "##" + dev.id;
+                    if (ImGui::Selectable(label.c_str(), dev.id == gameVoiceMicDevice_)) {
+                        chosen = dev.id;
+                        changed = true;
+                    }
+                }
+                ImGui::EndCombo();
+                if (changed && chosen != gameVoiceMicDevice_) {
+                    gameVoiceMicDevice_ = chosen;
+                    bili_.setSetting("gameVoice.micDevice", chosen);
+                    if (gameVoiceEnabled_) reconfigureGameVoice();
+                }
+            }
+            ImGui::TextDisabled("主麦是共享采集，不会独占；切换主麦或模式会重新加载当前曲目。");
+        }
+        int musicValue = gameVoiceMusicVolume_;
+        ImGui::SetNextItemWidth(380.0f);
+        if (ImGui::SliderInt("游戏内音乐音量", &musicValue, 0, 100, "%d%%")) {
+            gameVoiceMusicVolume_ = musicValue;
+            gameVoice_.setMusicPercent(gameVoiceMusicVolume_);
+        }
+        if (ImGui::IsItemDeactivatedAfterEdit()) {
+            bili_.setSetting("gameVoice.musicVolume", std::to_string(gameVoiceMusicVolume_));
+        }
+        int micValue = gameVoiceMicVolume_;
+        ImGui::SetNextItemWidth(380.0f);
+        if (ImGui::SliderInt("主麦音量（发给队友）", &micValue, 0, 100, "%d%%")) {
+            gameVoiceMicVolume_ = micValue;
+            gameVoice_.setMicPercent(gameVoiceMicVolume_);
+        }
+        if (ImGui::IsItemDeactivatedAfterEdit()) {
+            bili_.setSetting("gameVoice.micVolume", std::to_string(gameVoiceMicVolume_));
+        }
+        ImGui::TextWrapped("「游戏内音乐音量」只决定队友听到的音乐多大；BiliMusic 主音量只影响你耳机里的声音。主麦音量只影响发给队友的说话声。");
+        ImGui::Spacing();
+        if (!gameVoiceError_.empty()) {
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.45f, 0.45f, 1.0f));
+            ImGui::TextWrapped("%s", gameVoiceError_.c_str());
+            ImGui::PopStyleColor();
+        }
+        if (!gameVoiceNotice_.empty()) {
+            ImGui::TextWrapped("%s", gameVoiceNotice_.c_str());
+        }
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::Spacing();
+        ImGui::TextWrapped("使用：开启后，在无畏契约 / QQ / 微信通话的语音设置里把「麦克风」选为 BILIMUSIC（完整名称通常显示为 BILIMUSIC (VB-Audio Virtual Cable)）。打开本功能期间，实际使用的是 BiliMusic 在后台采集的实体主麦（如果选了主麦 + 音乐）；其他软件仍可正常使用实体主麦。");
+        ImGui::TextWrapped("不需要时：关闭本功能即可停止采集与虚拟输出；虚拟声卡驱动可通过随包的 VB-CABLE 官方卸载程序卸载（管理员，卸载后重启）。");
+        ImGui::TextWrapped("虚拟声卡由 VB-Audio 的 VB-CABLE 提供（www.vb-cable.com），是捐赠制软件，欢迎前往官网支持；BiliMusic 只负责内置混音与配置，不会录制游戏或系统其他声音。");
+        ImGui::Spacing();
+        ImGui::PopTextWrapPos();
+        ImGui::EndChild();
+        ImGui::Spacing();
+        if (ImGui::Button("VB-CABLE 官网 / 捐赠", ImVec2(180.0f, 30.0f))) openVbCableWebsite();
+        ImGui::SameLine();
+        if (ImGui::Button("刷新状态", ImVec2(100.0f, 30.0f))) refreshGameVoiceState(true);
+        ImGui::SameLine();
+        if (ImGui::Button("关闭", ImVec2(90.0f, 30.0f))) {
+            gameVoiceDialogRequested_ = false;
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
+
     // ---- 下载确认 ----
     if (downloadDialogRequested_) ImGui::OpenPopup("下载歌曲");
     ImGui::SetNextWindowPos(center, ImGuiCond_Always, ImVec2(0.5f, 0.5f));
@@ -3712,6 +5193,67 @@ void App::drawM3Dialogs() {
         const std::string dataDir = wideToUtf8(LibraryStore::dataDir());
         ImGui::Text("bilimusic v%s", BILIMUSIC_VERSION);
         ImGui::TextDisabled("数据目录：%s", dataDir.c_str());
+        ImGui::Spacing();
+        ImGui::TextUnformatted("背景（主界面与正在播放页）");
+        static const char* kBgKeys[] = {"silk", "mist", "aurora", "wallpaper", "image", "we"};
+        static const char* kBgNames[] = {"丝绸（封面取色）", "烟雾（封面取色）", "极光（封面取色）",
+                                        "桌面壁纸", "本地图片", "Wallpaper Engine 壁纸…"};
+        int bgIndex = 0;
+        for (int i = 0; i < 6; ++i) {
+            if (backgroundMode_ == kBgKeys[i]) { bgIndex = i; break; }
+        }
+        const char* bgPreviewName = (bgIndex == 5 && backgroundMode_ == "we") ? "Wallpaper Engine 壁纸"
+                                                                              : kBgNames[bgIndex];
+        ImGui::SetNextItemWidth(250.0f);
+        if (ImGui::BeginCombo("##background_mode", bgPreviewName)) {
+            for (int i = 0; i < 6; ++i) {
+                const bool selected = i == bgIndex;
+                if (ImGui::Selectable(kBgNames[i], selected)) {
+                    if (i == 4) {
+                        if (backgroundImagePath_.empty()) pickBackgroundImage();
+                        else setBackgroundMode("image");
+                    } else if (i == 5) {
+                        // 打开本机 WE 壁纸库；选定后才切换到 we 模式
+                        settingsDialogRequested_ = false;
+                        ImGui::CloseCurrentPopup();
+                        openWePicker();
+                    } else {
+                        setBackgroundMode(kBgKeys[i]);
+                    }
+                }
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("选择图片…", ImVec2(111.0f, 0.0f))) pickBackgroundImage();
+        ImGui::SameLine();
+        if (ImGui::Button("选择 WE 壁纸…", ImVec2(133.0f, 0.0f))) {
+            settingsDialogRequested_ = false;
+            ImGui::CloseCurrentPopup();
+            openWePicker();
+        }
+        if (backgroundMode_ == "image") {
+            if (backgroundImagePath_.empty()) {
+                ImGui::TextDisabled("还没有选择图片，点击「选择图片…」");
+            } else {
+                const std::string fileName = pathToUtf8(std::filesystem::path(utf8ToWide(backgroundImagePath_)).filename());
+                ImGui::TextDisabled("当前图片：%s", fileName.c_str());
+            }
+        } else if (backgroundMode_ == "we") {
+            const Ui::WeWallpaperEntry* cur = Ui::FindWeWallpaper(weWallpaperPath_);
+            if (weWallpaperPath_.empty()) {
+                ImGui::TextDisabled("还没有选择 Wallpaper Engine 壁纸，点击「选择 WE 壁纸…」");
+            } else if (cur != nullptr) {
+                ImGui::TextDisabled("当前 WE 壁纸：%s（%s）", cur->title.c_str(),
+                                    Ui::WeWallpaperTypeLabel(cur->type).c_str());
+            } else {
+                ImGui::TextDisabled("当前 WE 壁纸已不可用，将回退封面氛围；点击「选择 WE 壁纸…」重新选择");
+            }
+        } else if (backgroundMode_ == "wallpaper") {
+            ImGui::TextDisabled("跟随当前 Windows 桌面壁纸；Wallpaper Engine 设置的壁纸会取其静态覆盖图");
+        } else {
+            ImGui::TextDisabled("丝绸/烟雾/极光会从当前封面提取主色，并随歌曲变化");
+        }
         ImGui::Spacing();
         if (ImGui::Button("打开数据目录", ImVec2(150.0f, 32.0f))) openDataFolder();
         ImGui::SameLine();
@@ -3961,22 +5503,23 @@ void App::drawM3Dialogs() {
         }
         ImGui::EndPopup();
     }
+    ImGui::PopStyleColor(2);
 }
 
 void App::drawDialogs() {
     const ImVec2 display = ImGui::GetIO().DisplaySize;
     const bool escapePressed = ImGui::IsKeyPressed(ImGuiKey_Escape, false);
     ImGui::PushStyleColor(ImGuiCol_Text, Ui::Vec4(Ui::Colors::Text));
-    ImGui::PushStyleColor(ImGuiCol_TextDisabled, Ui::Vec4(Ui::Colors::Text3));
+    ImGui::PushStyleColor(ImGuiCol_TextDisabled, Ui::Vec4(Ui::Colors::Text2));
     ImGui::PushStyleColor(ImGuiCol_WindowBg, Ui::Vec4(Ui::Colors::Dialog));
     ImGui::PushStyleColor(ImGuiCol_PopupBg, Ui::Vec4(Ui::Colors::Dialog));
-    ImGui::PushStyleColor(ImGuiCol_Border, Ui::Vec4(Ui::Colors::Divider));
-    ImGui::PushStyleColor(ImGuiCol_FrameBg, Ui::Vec4(Ui::Colors::BgTitleBar));
+    // 细高光边线 + 中性玻璃按钮（危险操作仍由各弹窗显式推红色）
+    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1.0f, 1.0f, 1.0f, 0.20f));
+    ImGui::PushStyleColor(ImGuiCol_FrameBg, Ui::Vec4(Ui::Colors::TagBg));
     ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, Ui::Vec4(Ui::Colors::Hover));
-    ImGui::PushStyleColor(ImGuiCol_Border, Ui::Vec4(Ui::Colors::Divider));
-    ImGui::PushStyleColor(ImGuiCol_Button, Ui::Vec4(Ui::Colors::Brand));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, Ui::Vec4(Ui::Colors::BrandHover));
-    ImGui::PushStyleColor(ImGuiCol_ButtonActive, Ui::Vec4(Ui::Colors::BrandHover));
+    ImGui::PushStyleColor(ImGuiCol_Button, Ui::Vec4(Ui::Colors::Hover));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, Ui::Vec4(Ui::Colors::Active));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, Ui::Vec4(Ui::Colors::Active));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(20.0f, 18.0f));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 12.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, 12.0f);
@@ -3990,6 +5533,7 @@ void App::drawDialogs() {
     if (linkDialogRequested_) {
         ImGui::OpenPopup("播放链接");
         linkDialogRequested_ = false;
+        autoFillLinkFromClipboard();
     }
     if (loginDialogRequested_) {
         ImGui::OpenPopup("登录 B 站");
@@ -4001,7 +5545,19 @@ void App::drawDialogs() {
     if (ImGui::BeginPopupModal("播放链接", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
         ImGui::TextUnformatted("粘贴 B 站视频链接 / BV 号，或歌单分享码（bm://pl/v1/…）：");
         ImGui::SetNextItemWidth(520.0f);
-        ImGui::InputText("##link", linkInput_, sizeof(linkInput_));
+        if (ImGui::InputText("##link", linkInput_, sizeof(linkInput_))) {
+            // 用户手动改过输入：之后到达的短链解析结果不再覆盖它
+            linkAutoText_.clear();
+            linkDialogHint_.clear();
+            linkDialogHintError_ = false;
+        }
+        if (!linkDialogHint_.empty()) {
+            ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 520.0f);
+            ImGui::PushStyleColor(ImGuiCol_Text, Ui::Vec4(linkDialogHintError_ ? IM_COL32(0xF2, 0x6B, 0x6B, 255) : Ui::Colors::Text2));
+            ImGui::TextUnformatted(linkDialogHint_.c_str());
+            ImGui::PopStyleColor();
+            ImGui::PopTextWrapPos();
+        }
         ImGui::Spacing();
         if (ImGui::Button("播放", ImVec2(110.0f, 32.0f))) {
             const std::string input = linkInput_;
@@ -4128,14 +5684,17 @@ void App::drawDialogs() {
     drawM3Dialogs();
 
     ImGui::PopStyleVar(8);
-    ImGui::PopStyleColor(11);
+    ImGui::PopStyleColor(10);
 }
 
 void App::draw() {
     ImGuiIO& io = ImGui::GetIO();
 
     // 沉浸模式快捷键（Java 版对齐）：空格 播放/暂停、[ ] 切歌、Esc 退出、F11 全屏切换
-    if (immersiveOpen_) {
+    // 注意：此处尚未 Begin 窗口，只能按 AnyPopup 查询（不能用按名字的 IsPopupOpen）
+    const bool anyImGuiPopupOpen =
+        ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
+    if (immersiveOpen_ && !wePickerOpen_ && !backgroundPanelOpen_ && !anyImGuiPopupOpen) {
         if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) closeImmersive();
         if (ImGui::IsKeyPressed(ImGuiKey_F11, false)) toggleImmersiveFullscreen();
         if (ImGui::IsKeyPressed(ImGuiKey_Space, false)) togglePlayback();
@@ -4144,6 +5703,13 @@ void App::draw() {
         if (ImGui::IsKeyPressed(ImGuiKey_RightBracket, false)) playNext();
         if (!io.KeyAlt && ImGui::IsKeyPressed(ImGuiKey_LeftArrow, false)) seekRelative(-3.0);
         if (!io.KeyAlt && ImGui::IsKeyPressed(ImGuiKey_RightArrow, false)) seekRelative(3.0);
+        // 快捷键也唤醒沉浸页 UI；F11 全屏会重置输入状态，这里补记一次活动时间
+        const ImGuiKey shortcutKeys[] = {ImGuiKey_Escape, ImGuiKey_F11, ImGuiKey_Space,
+                                         ImGuiKey_LeftBracket, ImGuiKey_RightBracket,
+                                         ImGuiKey_LeftArrow, ImGuiKey_RightArrow};
+        for (ImGuiKey key : shortcutKeys) {
+            if (ImGui::IsKeyPressed(key, false)) { immersiveLastActivityTick_ = GetTickCount64(); break; }
+        }
     }
     // 窗口内快捷键：空格 = 播放/暂停，←/→（或 [ ]）= 切歌，F11 = 全屏
     if (!immersiveOpen_ && ImGui::IsKeyPressed(ImGuiKey_F11, false)) toggleImmersiveFullscreen();
@@ -4186,6 +5752,13 @@ void App::draw() {
     }
     const float sidebarWidth = sidebarAnimWidth_;
 
+    const bool inImmersive = immersiveOpen_ || immersiveClosing_;
+    if (!inImmersive) {
+        // 主界面背景画在所有窗口下面（root 透明后，侧栏/播放条半透明透出背景）
+        drawBackgroundLayer(ImGui::GetBackgroundDrawList(), 0.0f, 0.0f, io.DisplaySize.x,
+                            io.DisplaySize.y, 1.0f, false);
+    }
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0, 0, 0, 0));
     ImGui::SetNextWindowPos(ImVec2(0, 0));
     ImGui::SetNextWindowSize(io.DisplaySize);
     const ImGuiWindowFlags rootFlags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
@@ -4193,8 +5766,9 @@ void App::draw() {
                                        ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollbar |
                                        ImGuiWindowFlags_NoBringToFrontOnFocus;
     ImGui::Begin("##root", nullptr, rootFlags);
+    ImGui::PopStyleColor();
 
-    if (immersiveOpen_ || immersiveClosing_) {
+    if (inImmersive) {
         drawImmersive();
         ImGui::End();
         return;
@@ -4208,7 +5782,7 @@ void App::draw() {
     Ui::SidebarActions sidebarActions;
     if (sidebarWidth > 1.0f) {
         ImGui::SetCursorPos(ImVec2(0, titleBarHeight));
-        ImGui::PushStyleColor(ImGuiCol_ChildBg, Ui::Vec4(Ui::Colors::BgSide));
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.047f, 0.047f, 0.056f, 0.60f));
         ImGui::BeginChild("##sidebar", ImVec2(sidebarWidth, mainHeight), ImGuiChildFlags_None,
                           ImGuiWindowFlags_NoScrollbar);
         ImGui::PopStyleColor();
@@ -4233,7 +5807,7 @@ void App::draw() {
 
     // ---------------- 播放条 ----------------
     ImGui::SetCursorPos(ImVec2(0, io.DisplaySize.y - playerHeight));
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, Ui::Vec4(Ui::Colors::BgPlayer));
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.037f, 0.039f, 0.049f, 0.74f));
     ImGui::BeginChild("##playbar", ImVec2(io.DisplaySize.x, playerHeight), ImGuiChildFlags_None,
                       ImGuiWindowFlags_NoScrollbar);
     ImGui::PopStyleColor();
@@ -4246,25 +5820,25 @@ void App::draw() {
     playBarData.mode = mode_;
     playBarData.title = playingTitle_.empty() ? "还没有在播放" : playingTitle_;
     playBarData.artist = playingArtist_.empty() ? "选一个歌单，或粘贴 BV 号" : playingArtist_;
-    if (const StoredSong* currentSong = findSong(playingSongId_)) {
-        playBarData.coverUrl = currentSong->coverUrl;
-    }
-    if (playBarData.coverUrl.empty()) {
-        if (const StoredPlaylist* playlist = currentPlaylist()) {
-            playBarData.coverUrl = playlist->coverUrl;
-            playBarData.coverPath = playlist->coverPath;
-        }
-    }
-    playBarData.showQuality = currentIsOnline_;
+    fillSingleCover(findSong(playingSongId_), store_.playlists(), &playBarData.coverUrl,
+                    &playBarData.coverPath);
+    playBarData.showQuality = currentIsOnline_ || localAudioActive_;
+    playBarData.qualityLocal = localAudioActive_ && !currentIsOnline_;
     playBarData.qualityId = qualityId_;
     playBarData.qualityLabel =
-        qualityNameForId(lastStreamQualityId_ > 0 ? lastStreamQualityId_ : qualityId_);
+        playBarData.qualityLocal ? localAudioLabel_
+                                 : qualityNameForId(lastStreamQualityId_ > 0 ? lastStreamQualityId_ : qualityId_);
+    playBarData.qualityTooltip = playBarData.qualityLocal ? localAudioTooltip_ : std::string();
+    playBarData.playbackRate = playbackRate_;
+    playBarData.preservePitch = preservePitch_;
     playBarData.immersive = immersiveOpen_;
     Ui::PlayBarActions playBarActions;
     Ui::DrawPlayBar(playBarData, &playBarActions, io.DisplaySize.x, playerHeight);
     ImGui::EndChild();
 
     drawDialogs();
+    drawWePicker();
+    drawBackgroundPanel();
 
     ImGui::End();
 
@@ -4289,11 +5863,14 @@ void App::draw() {
         accountId_ = 0;
         setStatus("");
     }
+    if (sidebarActions.openNowPlaying) openImmersive();
+    if (sidebarActions.openBackgroundPanel) openBackgroundPanel();
     if (sidebarActions.openOutputDevice) {
         refreshOutputDevices();
         outputDeviceDialogRequested_ = true;
     }
     if (sidebarActions.openCacheSettings) cacheSettingsDialogRequested_ = true;
+    if (sidebarActions.openGameVoice) openGameVoiceDialog();
     if (sidebarActions.openSettings) settingsDialogRequested_ = true;
     if (sidebarActions.toggleActionsExpanded) {
         sidebarActionsExpanded_ = !sidebarActionsExpanded_;
@@ -4462,6 +6039,8 @@ void App::draw() {
         }
     }
     if (playBarActions.qualitySelected) applyQualitySelection(playBarActions.qualityId);
+    if (playBarActions.playbackRateSelected) applyPlaybackRate(playBarActions.playbackRate);
+    if (playBarActions.preservePitchChanged) applyPreservePitch(playBarActions.preservePitch);
     if (playBarActions.download) startDownloadCurrent();
     if (playBarActions.openQueue) queueDialogRequested_ = true;
     if (playBarActions.openSleepTimer) sleepDialogRequested_ = true;

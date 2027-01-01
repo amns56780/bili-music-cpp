@@ -40,7 +40,7 @@ std::string formatDate(int64_t epochMs) {
 }
 
 std::string formatDuration(int64_t ms) {
-    if (ms <= 0) return "0:00";
+    if (ms <= 0) return "--:--";
     const int64_t totalSeconds = ms / 1000;
     char buffer[32];
     std::snprintf(buffer, sizeof(buffer), "%lld:%02lld", (long long)(totalSeconds / 60),
@@ -132,11 +132,13 @@ void DrawPlaylistPage(const LibraryStore& store, const StoredPlaylist* playlist,
             }
             ImGui::SetCursorPos(ImVec2(searchX, buttonY + 1.0f));
             ImGui::PushStyleColor(ImGuiCol_FrameBg, Colors::TagBg);
+            ImGui::PushStyleColor(ImGuiCol_TextDisabled, IM_COL32(232, 226, 220, 190));
             ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10.0f, 7.0f));
             ImGui::SetNextItemWidth(searchWidth);
             ImGui::InputTextWithHint("##playlist_search", "搜索歌曲 / UP 主（Ctrl+F）", searchText,
                                      (size_t)searchCapacity);
             ImGui::PopStyleVar();
+            ImGui::PopStyleColor();
             ImGui::PopStyleColor();
             if (filtering) {
                 // 结果计数 + 一键清空，紧贴在搜索框左边。

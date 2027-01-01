@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>BiliMusic · WebWallGL prototype</title>
+<style>html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#000}#wp{position:fixed;inset:0}</style>
+</head>
+<body>
+<div id="wp"></div>
+<script src="/app/webwallgl.global.min.js"></script>
+<script>
+(async function () {
+  var status = "boot";
+  window.__weProtoState = function () { return status; };
+  try {
+    var rawBase = new URLSearchParams(location.search).get("wallpaper") || "/wallpaper/";
+    var base = rawBase.indexOf("http") === 0 ? rawBase : (location.origin + rawBase);
+    var mod = window.WebWallGL;
+    if (!mod || typeof mod.mount !== "function") throw new Error("WebWallGL global missing");
+    status = "mounting";
+    var player = await mod.mount(document.getElementById("wp"), {
+      source: mod.httpSource(base),
+      scriptTrust: "off",
+      autoplay: true,
+      background: true
+    });
+    window.__weProtoPlayer = player;
+    status = "mounted";
+    console.log("WE prototype mounted: " + base);
+  } catch (err) {
+    status = "error: " + (err && err.message ? err.message : String(err));
+    console.log("WE prototype error: " + status);
+  }
+})();
+</script>
+</body>
+</html>

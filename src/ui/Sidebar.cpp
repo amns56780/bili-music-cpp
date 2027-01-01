@@ -69,6 +69,78 @@ void drawPlaylistRow(const ImVec2& origin, const StoredPlaylist& playlist, const
     }
 }
 
+// 底部常驻工具条布局：侧栏宽 240，左右各留 8，4 列 × 2 行。
+constexpr float kToolbarSidePadding = 8.0f;
+constexpr float kToolbarTopGap = 8.0f;
+constexpr float kToolbarBottomMargin = 6.0f;
+constexpr float kToolbarRowHeight = 48.0f;
+constexpr float kToolbarRowGap = 2.0f;
+constexpr float kToolbarColGap = 4.0f;
+
+// 常驻工具块（参考设计稿 .tool-btn）：圆角 11，图标在上（19px）、标签在下（10.5px）。
+// origin 是块的屏幕坐标左上角；返回是否被点击。badge < 0 时不画数量角标。
+bool sidebarToolTile(const char* id, uint32_t icon, const std::string& label, ImVec2 origin,
+                     float width, float height, const std::string& tooltip, int badge) {
+    ImGui::PushID(id);
+    ImGui::SetCursorScreenPos(origin);
+    const bool pressed = ImGui::InvisibleButton("##tile", ImVec2(width, height));
+    const bool hovered = ImGui::IsItemHovered();
+    const bool held = ImGui::IsItemActive();
+    if (hovered) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+    ImDrawList* draw = ImGui::GetWindowDrawList();
+    const float radius = 11.0f;
+    if (hovered || held) {
+        // 半透明白色玻璃高亮，不用实心灰底
+        draw->AddRectFilled(origin, ImVec2(origin.x + width, origin.y + height),
+                            held ? Colors::Active : Colors::Hover, radius);
+        draw->AddRect(origin, ImVec2(origin.x + width, origin.y + height),
+                      IM_COL32(255, 255, 255, 44), radius, 0, 1.0f);
+    }
+    ImFont* font = GetFonts().body;
+    const float iconSize = 19.0f;
+    const std::string glyph = Icons::Utf8(icon);
+    const float iconWidth = font->CalcTextSizeA(iconSize, FLT_MAX, 0.0f, glyph.c_str()).x;
+    const std::string badgeText =
+        badge < 0 ? std::string() : (badge > 99 ? std::string("99+") : std::to_string(badge));
+    float badgeW = 0.0f;
+    float badgeTextW = 0.0f;
+    if (!badgeText.empty()) {
+        badgeTextW = font->CalcTextSizeA(8.5f, FLT_MAX, 0.0f, badgeText.c_str()).x;
+        badgeW = std::max(14.0f, badgeTextW + 7.0f);
+    }
+    // 角标比单字宽时把图标略往左让，避免两位/三位数压到图标
+    const float iconShift = badgeW > 14.0f ? (badgeW - 14.0f) * 0.5f : 0.0f;
+    // 图标字形视觉中心约在 textTop + 0.325 * size；按此让图标落在块内上半区
+    const float iconTop = origin.y + 16.5f - iconSize * 0.325f;
+    draw->AddText(font, iconSize,
+                  ImVec2(origin.x + (width - iconWidth) * 0.5f - iconShift, iconTop),
+                  hovered ? Colors::BrandHover : Colors::Text2, glyph.c_str());
+    const float labelSize = 10.5f;
+    const float labelWidth = font->CalcTextSizeA(labelSize, FLT_MAX, 0.0f, label.c_str()).x;
+    draw->AddText(font, labelSize,
+                  ImVec2(origin.x + (width - labelWidth) * 0.5f, origin.y + 29.5f),
+                  hovered ? Colors::Text : Colors::Text2, label.c_str());
+    if (!badgeText.empty()) {
+        const float badgeH = 12.0f;
+        const ImVec2 bMin(origin.x + width - badgeW - 3.0f, origin.y + 3.0f);
+        const ImVec2 bMax(bMin.x + badgeW, bMin.y + badgeH);
+        draw->AddRectFilled(bMin, bMax, Colors::BrandSoft, badgeH * 0.5f);
+        draw->AddRect(bMin, bMax, IM_COL32(0xEC, 0x41, 0x41, 100), badgeH * 0.5f, 0, 1.0f);
+        draw->AddText(font, 8.5f,
+                      ImVec2((bMin.x + bMax.x - badgeTextW) * 0.5f, bMin.y + 1.0f),
+                      Colors::Text, badgeText.c_str());
+    }
+    if (hovered && !tooltip.empty()) {
+        ImGui::BeginTooltip();
+        ImGui::PushTextWrapPos(ImGui::GetFontSize() * 18.0f);
+        ImGui::TextUnformatted(tooltip.c_str());
+        ImGui::PopTextWrapPos();
+        ImGui::EndTooltip();
+    }
+    ImGui::PopID();
+    return pressed;
+}
+
 }  // namespace
 
 void DrawSidebar(const LibraryStore& store, long long selectedPlaylistId, float height,
@@ -126,11 +198,9 @@ void DrawSidebar(const LibraryStore& store, long long selectedPlaylistId, float 
 
     // ---------------- 歌单列表 ----------------
     const float listTop = 146.0f;
-    // 底部区域：折叠标题行 +（展开时的 5 个入口）
-    const float actionsHeaderHeight = 30.0f;
-    const float actionRowHeight = 36.0f;
-    const float bottomArea = 8.0f + actionsHeaderHeight +
-                             (actionsExpanded ? 5.0f * actionRowHeight : 0.0f) + 6.0f;
+    // 底部区域：常驻工具条两行高度 + 顶/底留白
+    const float bottomArea = kToolbarTopGap + kToolbarRowHeight * 2.0f + kToolbarRowGap +
+                             kToolbarBottomMargin;
     const float statusArea = statusText.empty() ? 0.0f : 22.0f;
     const float listHeight = height - listTop - bottomArea - statusArea;
     if (listHeight > 40.0f) {
@@ -239,7 +309,7 @@ void DrawSidebar(const LibraryStore& store, long long selectedPlaylistId, float 
         ImGui::PopStyleColor();
     }
 
-    // ---------------- 状态行 + 分隔线 + 底部入口 ----------------
+    // ---------------- 状态行 + 分隔线 + 常驻工具条 ----------------
     const float dividerY = height - bottomArea;
     if (!statusText.empty()) {
         TextEllipsis(statusText, width - 24.0f, GetFonts().small,
@@ -251,70 +321,56 @@ void DrawSidebar(const LibraryStore& store, long long selectedPlaylistId, float 
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", statusText.c_str());
         ImGui::PopID();
     }
-    DividerLine(0.0f, width, dividerY);
+    // DividerLine 内部直接写屏幕坐标，这里用 abs() 把侧栏局部坐标换算过去。
+    draw->AddLine(abs(0.0f, dividerY), abs(width, dividerY), Colors::Divider, 1.0f);
 
-    // 折叠/展开底部入口的标题行
-    float actionY = dividerY + 6.0f;
-    ImGui::SetCursorPos(ImVec2(8.0f, actionY));
-    ImGui::PushID("actions_header");
-    const float actionsHeaderWidth = width - 16.0f;
-    const bool actionsHeaderPressed =
-        ImGui::InvisibleButton("##actions_header", ImVec2(actionsHeaderWidth, actionsHeaderHeight));
-    const bool actionsHeaderHovered = ImGui::IsItemHovered();
-    ImGui::PopID();
-    if (actionsHeaderHovered) {
-        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-        draw->AddRectFilled(ImGui::GetItemRectMin(),
-                            ImVec2(ImGui::GetItemRectMin().x + actionsHeaderWidth,
-                                   ImGui::GetItemRectMin().y + actionsHeaderHeight),
-                            Colors::Hover, 8.0f);
+    // 常驻平铺工具条：4 列 × 2 行。actionsExpanded 是旧折叠状态的遗留参数，
+    // 保留函数签名但不再影响显示（永远平铺，不再有「功能 ^」折叠头）。
+    (void)actionsExpanded;
+    const float tileW = (width - kToolbarSidePadding * 2.0f - kToolbarColGap * 3.0f) / 4.0f;
+    const float row1Y = dividerY + kToolbarTopGap;
+    const float row2Y = row1Y + kToolbarRowHeight + kToolbarRowGap;
+    auto tileX = [&](int col) { return kToolbarSidePadding + (float)col * (tileW + kToolbarColGap); };
+
+    if (sidebarToolTile("now_playing", Icons::MusicNote, "正在播放", abs(tileX(0), row1Y), tileW,
+                        kToolbarRowHeight, "打开正在播放页：封面取色 / 壁纸背景 / 真实频谱", -1)) {
+        actions->openNowPlaying = true;
     }
-    const ImVec2 actionsHeaderPos = ImGui::GetItemRectMin();
-    draw->AddText(GetFonts().small, 15.0f,
-                  ImVec2(actionsHeaderPos.x + 10.0f,
-                         actionsHeaderPos.y + (actionsHeaderHeight - 15.0f) * 0.5f + 1.0f),
-                  Colors::Text3, "功能");
-    // 展开时箭头朝下（指向下方内容），收起时朝上（表示点击展开）
-    const std::string chevron =
-        Icons::Utf8(actionsExpanded ? Icons::ExpandMore : Icons::ExpandLess);
-    draw->AddText(GetFonts().body, 18.0f,
-                  ImVec2(actionsHeaderPos.x + actionsHeaderWidth - 28.0f,
-                         actionsHeaderPos.y + (actionsHeaderHeight - 18.0f) * 0.5f + 2.5f),
-                  actionsHeaderHovered ? Colors::Text2 : Colors::Text3, chevron.c_str());
-    if (actionsHeaderPressed) actions->toggleActionsExpanded = true;
-
-    if (actionsExpanded) {
-        actionY += actionsHeaderHeight + 2.0f;
-        ImGui::SetCursorPos(ImVec2(8.0f, actionY));
-        if (SidebarAction("local_music", Icons::FolderOpen, "本地音乐", 36.0f,
-                          "扫描本地音乐文件夹：点右上角「…」菜单 →「扫描本地音乐文件夹」")) {
-            actions->openLocalMusic = true;
-        }
-        actionY += actionRowHeight;
-        ImGui::SetCursorPos(ImVec2(8.0f, actionY));
-        if (SidebarAction("output_device", Icons::Headset, "输出设备", 36.0f,
-                          "选择音乐输出到哪个设备；下一首 / 重新播放后生效")) {
-            actions->openOutputDevice = true;
-        }
-        actionY += actionRowHeight;
-        ImGui::SetCursorPos(ImVec2(8.0f, actionY));
-        if (SidebarAction("cache_settings", Icons::Tune, "播放缓存", 36.0f,
-                          "网络缓存范围、整首缓存开关、清除播放缓存")) {
-            actions->openCacheSettings = true;
-        }
-        actionY += actionRowHeight;
-        ImGui::SetCursorPos(ImVec2(8.0f, actionY));
-        if (SidebarAction("import_playlist", Icons::CloudDownload,
-                          "导入歌单（" + std::to_string(playlistCount) + "）", 36.0f,
-                          "从 B 站收藏夹 / UP 主投稿 / 合集 / 视频链接导入歌单")) {
-            actions->toggleImportMenu = true;
-        }
-        actionY += actionRowHeight;
-        ImGui::SetCursorPos(ImVec2(8.0f, actionY));
-        if (SidebarAction("app_settings", Icons::Settings, "设置", 36.0f,
-                          "版本信息、数据目录、播放缓存、卸载")) {
-            actions->openSettings = true;
-        }
+    if (sidebarToolTile("local_music", Icons::FolderOpen, "本地音乐", abs(tileX(1), row1Y), tileW,
+                        kToolbarRowHeight,
+                        "扫描本地音乐文件夹：点右上角「…」菜单 →「扫描本地音乐文件夹」", -1)) {
+        actions->openLocalMusic = true;
+    }
+    if (sidebarToolTile("output_device", Icons::Headset, "输出设备", abs(tileX(2), row1Y), tileW,
+                        kToolbarRowHeight,
+                        "选择音乐输出到哪个设备；下一首 / 重新播放后生效", -1)) {
+        actions->openOutputDevice = true;
+    }
+    if (sidebarToolTile("game_voice", Icons::GraphicEq, "游戏放歌", abs(tileX(3), row1Y), tileW,
+                        kToolbarRowHeight,
+                        "游戏内放歌：把音乐（可混入主麦）送到虚拟麦克风 BILIMUSIC，供无畏契约 / QQ / 微信语音使用",
+                        -1)) {
+        actions->openGameVoice = true;
+    }
+    if (sidebarToolTile("background", Icons::Image, "背景", abs(tileX(0), row2Y), tileW,
+                        kToolbarRowHeight,
+                        "背景：丝绸/烟雾/极光/桌面壁纸/本地图片/Wallpaper Engine 壁纸", -1)) {
+        actions->openBackgroundPanel = true;
+    }
+    if (sidebarToolTile("cache_settings", Icons::Tune, "播放缓存", abs(tileX(1), row2Y), tileW,
+                        kToolbarRowHeight, "网络缓存范围、整首缓存开关、清除播放缓存", -1)) {
+        actions->openCacheSettings = true;
+    }
+    if (sidebarToolTile("import_playlist", Icons::CloudDownload, "导入歌单", abs(tileX(2), row2Y),
+                        tileW, kToolbarRowHeight,
+                        "从 B 站收藏夹 / UP 主投稿 / 合集 / 视频链接导入歌单（当前 " +
+                            std::to_string(playlistCount) + " 个歌单）",
+                        playlistCount)) {
+        actions->toggleImportMenu = true;
+    }
+    if (sidebarToolTile("app_settings", Icons::Settings, "设置", abs(tileX(3), row2Y), tileW,
+                        kToolbarRowHeight, "版本信息、数据目录、播放缓存、卸载", -1)) {
+        actions->openSettings = true;
     }
 }
 

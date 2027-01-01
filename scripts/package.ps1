@@ -59,6 +59,19 @@ Copy-Item (Join-Path $root 'third_party\icons\bilimusic.ico') (Join-Path $stage 
 Copy-Item (Join-Path $pkgSrc 'bilimusic.bat') (Join-Path $stage 'bilimusic.bat') -Force
 Copy-Item (Join-Path $pkgSrc 'readme.txt') (Join-Path $stage 'readme.txt') -Force
 
+# Game voice: bundle the official VB-Audio VB-CABLE package unmodified (donationware).
+$vbCableSrc = Join-Path $root 'resources\vbcable\extracted'
+$vbCableStage = Join-Path $stage 'gamevoice\vbcable'
+if (-not (Test-Path (Join-Path $vbCableSrc 'VBCABLE_Setup_x64.exe'))) {
+    throw ('missing VB-CABLE official package: ' + $vbCableSrc)
+}
+New-Item -ItemType Directory -Force -Path $vbCableStage | Out-Null
+Copy-Item (Join-Path $vbCableSrc '*') $vbCableStage -Recurse -Force
+$vbCableZip = Join-Path $root 'resources\vbcable\VBCABLE_Driver_Pack46.zip'
+if (Test-Path $vbCableZip) {
+    Copy-Item $vbCableZip (Join-Path $stage 'gamevoice\VBCABLE_Driver_Pack46.zip') -Force
+}
+
 $assetsStage = Join-Path $stage 'assets'
 New-Item -ItemType Directory -Force -Path $assetsStage | Out-Null
 $iconFont = Join-Path $buildDir 'assets\MaterialIcons-Regular.ttf'
@@ -97,7 +110,8 @@ $vlcMb = [math]::Round((($vlcFiles | Measure-Object Length -Sum).Sum) / 1MB, 1)
 Write-Host ('  VLC: {0} files, {1} MB' -f $vlcFiles.Count, $vlcMb)
 
 foreach ($need in @('bilimusic.exe', 'bilimusic.ico', 'bilimusic.bat', 'readme.txt',
-        'assets\MaterialIcons-Regular.ttf', 'vlc\libvlc.dll', 'vlc\plugins')) {
+        'assets\MaterialIcons-Regular.ttf', 'vlc\libvlc.dll', 'vlc\plugins',
+        'gamevoice\vbcable\VBCABLE_Setup_x64.exe', 'gamevoice\vbcable\readme.txt')) {
     if (-not (Test-Path (Join-Path $stage $need))) { throw ('staged package is missing ' + $need) }
 }
 

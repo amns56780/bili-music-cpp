@@ -13,7 +13,10 @@ struct SidebarActions {
     long long playlistId = -1;
     bool createPlaylist = false;
     bool openLocalMusic = false;
+    bool openNowPlaying = false;
     bool openOutputDevice = false;
+    bool openGameVoice = false;
+    bool openBackgroundPanel = false;
     bool openCacheSettings = false;
     bool openSettings = false;
     bool toggleImportMenu = false;

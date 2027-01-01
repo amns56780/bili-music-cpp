@@ -19,9 +19,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <utility>
 #include <map>
 #include <mutex>
 #include <set>
@@ -48,6 +51,8 @@ struct Entry {
     bool ready = false;   // 字节已就绪，等待主线程上传
     bool started = false; // 已发起下载
     bool failed = false;
+    ColorPalette palette = {{255, 176, 124}, {255, 93, 122}, {75, 31, 99}, {26, 12, 9}};
+    bool hasPalette = false;
 };
 
 std::mutex gMutex;
@@ -78,6 +83,162 @@ std::vector<unsigned char> readWholeFile(const std::string& path) {
     return bytes;
 }
 
+uint32_t hashSeed(const std::string& s) {
+    uint32_t h = 2166136261u;
+    for (unsigned char c : s) {
+        h ^= c;
+        h *= 16777619u;
+    }
+    return h;
+}
+
+struct PaletteCand {
+    double weight = 0.0;
+    double r = 0.0, g = 0.0, b = 0.0;
+};
+
+float clampf01(float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); }
+
+void rgbToHsv(float r, float g, float b, float* h, float* s, float* v) {
+    const float maxc = std::max(r, std::max(g, b));
+    const float minc = std::min(r, std::min(g, b));
+    const float delta = maxc - minc;
+    *v = maxc;
+    *s = maxc > 0.0001f ? delta / maxc : 0.0f;
+    if (delta < 0.0001f) { *h = 0.0f; return; }
+    if (maxc == r) *h = (g - b) / delta + (g < b ? 6.0f : 0.0f);
+    else if (maxc == g) *h = (b - r) / delta + 2.0f;
+    else *h = (r - g) / delta + 4.0f;
+    *h /= 6.0f;
+}
+
+void hsvToRgb(float h, float s, float v, float* r, float* g, float* b) {
+    if (s <= 0.0001f) { *r = *g = *b = v; return; }
+    float hh = std::fmod(h * 6.0f, 6.0f);
+    if (hh < 0.0f) hh += 6.0f;
+    const int i = (int)hh;
+    const float f = hh - (float)i;
+    const float p = v * (1.0f - s);
+    const float q = v * (1.0f - s * f);
+    const float t = v * (1.0f - s * (1.0f - f));
+    switch (i % 6) {
+        case 0: *r = v; *g = t; *b = p; break;
+        case 1: *r = q; *g = v; *b = p; break;
+        case 2: *r = p; *g = v; *b = t; break;
+        case 3: *r = p; *g = q; *b = v; break;
+        case 4: *r = t; *g = p; *b = v; break;
+        default: *r = v; *g = p; *b = q; break;
+    }
+}
+
+void makeAccent(const float src[3], float hueShift, float satBoost, float minValue, unsigned char out[3]) {
+    float h = 0.0f, s = 0.0f, v = 0.0f;
+    rgbToHsv(src[0] / 255.0f, src[1] / 255.0f, src[2] / 255.0f, &h, &s, &v);
+    h += hueShift;
+    while (h < 0.0f) h += 1.0f;
+    while (h >= 1.0f) h -= 1.0f;
+    s = clampf01(s * satBoost + 0.12f);
+    v = std::max(v, minValue);
+    v = std::min(v, 0.95f);
+    float r = 0.0f, g = 0.0f, b = 0.0f;
+    hsvToRgb(h, s, v, &r, &g, &b);
+    out[0] = (unsigned char)std::lround(clampf01(r) * 255.0f);
+    out[1] = (unsigned char)std::lround(clampf01(g) * 255.0f);
+    out[2] = (unsigned char)std::lround(clampf01(b) * 255.0f);
+}
+
+ColorPalette fallbackPalette(const std::string& seed) {
+    static const ColorPalette kFallback[] = {
+        {{255, 176, 124}, {255, 93, 122}, {75, 31, 99}, {21, 10, 18}},
+        {{125, 211, 252}, {99, 102, 241}, {30, 27, 75}, {8, 10, 28}},
+        {{253, 230, 138}, {251, 146, 60}, {124, 45, 18}, {26, 11, 5}},
+        {{134, 239, 172}, {20, 184, 166}, {19, 78, 74}, {4, 25, 26}},
+        {{249, 168, 212}, {192, 132, 252}, {88, 28, 135}, {24, 8, 38}},
+        {{147, 197, 253}, {56, 189, 248}, {12, 74, 110}, {3, 23, 37}},
+        {{252, 165, 165}, {244, 63, 94}, {127, 29, 29}, {30, 7, 7}},
+        {{196, 181, 253}, {139, 92, 246}, {49, 46, 129}, {13, 11, 42}},
+        {{253, 186, 116}, {249, 115, 22}, {124, 45, 18}, {27, 10, 4}},
+        {{165, 243, 252}, {34, 211, 238}, {21, 94, 117}, {6, 32, 41}}
+    };
+    return kFallback[hashSeed(seed) % (sizeof(kFallback) / sizeof(kFallback[0]))];
+}
+
+ColorPalette paletteFromPixels(const unsigned char* pixels, int width, int height) {
+    struct Bin {
+        double weight = 0.0;
+        double r = 0.0, g = 0.0, b = 0.0;
+    };
+    Bin bins[6][6][6];
+    const int step = std::max(1, std::max(width, height) / 96);
+    int samples = 0;
+    for (int y = 0; y < height; y += step) {
+        for (int x = 0; x < width; x += step) {
+            const unsigned char* p = pixels + ((size_t)y * width + x) * 4;
+            if (p[3] < 100) continue;
+            const float r = p[0], g = p[1], b = p[2];
+            const float maxc = std::max(r, std::max(g, b));
+            const float minc = std::min(r, std::min(g, b));
+            const float sat = maxc > 1.0f ? (maxc - minc) / maxc : 0.0f;
+            const float lum = (r + g + b) / 765.0f;
+            if (maxc < 16.0f) continue;
+            const float weight = 0.18f + sat * 1.15f + lum * 0.28f;
+            Bin& bin = bins[p[0] * 6 / 256][p[1] * 6 / 256][p[2] * 6 / 256];
+            bin.weight += weight;
+            bin.r += r * weight;
+            bin.g += g * weight;
+            bin.b += b * weight;
+            ++samples;
+        }
+    }
+    if (samples == 0) return fallbackPalette("default");
+    std::vector<PaletteCand> cands;
+    for (int ri = 0; ri < 6; ++ri) {
+        for (int gi = 0; gi < 6; ++gi) {
+            for (int bi = 0; bi < 6; ++bi) {
+                const Bin& bin = bins[ri][gi][bi];
+                if (bin.weight <= 0.0) continue;
+                PaletteCand c;
+                c.weight = bin.weight;
+                c.r = bin.r / bin.weight;
+                c.g = bin.g / bin.weight;
+                c.b = bin.b / bin.weight;
+                cands.push_back(c);
+            }
+        }
+    }
+    std::sort(cands.begin(), cands.end(), [](const PaletteCand& a, const PaletteCand& b) { return a.weight > b.weight; });
+    ColorPalette pal = fallbackPalette("default");
+    float p1[3] = {(float)cands[0].r, (float)cands[0].g, (float)cands[0].b};
+    float p2[3] = {p1[0], p1[1], p1[2]};
+    float p3[3] = {p1[0], p1[1], p1[2]};
+    bool have2 = false, have3 = false;
+    auto dist = [](const float a[3], const PaletteCand& b) {
+        const float dr = a[0] - (float)b.r, dg = a[1] - (float)b.g, db = a[2] - (float)b.b;
+        return std::sqrt(dr * dr + dg * dg + db * db);
+    };
+    for (size_t i = 1; i < cands.size(); ++i) {
+        if (!have2 && dist(p1, cands[i]) > 88.0) {
+            p2[0] = (float)cands[i].r; p2[1] = (float)cands[i].g; p2[2] = (float)cands[i].b;
+            have2 = true;
+            continue;
+        }
+        if (have2 && !have3 && dist(p1, cands[i]) > 80.0 && dist(p2, cands[i]) > 72.0) {
+            p3[0] = (float)cands[i].r; p3[1] = (float)cands[i].g; p3[2] = (float)cands[i].b;
+            have3 = true;
+            break;
+        }
+    }
+    makeAccent(p1, 0.0f, 1.18f, 0.62f, pal.a);
+    if (have2) makeAccent(p2, 0.0f, 1.15f, 0.52f, pal.b);
+    else makeAccent(p1, 0.09f, 1.2f, 0.52f, pal.b);
+    if (have3) makeAccent(p3, 0.0f, 1.1f, 0.45f, pal.c);
+    else makeAccent(p1, -0.12f, 1.15f, 0.36f, pal.c);
+    pal.d[0] = (unsigned char)std::lround(clampf01((p1[0] * 0.16f + 11.0f) / 255.0f) * 255.0f);
+    pal.d[1] = (unsigned char)std::lround(clampf01((p1[1] * 0.16f + 9.0f) / 255.0f) * 255.0f);
+    pal.d[2] = (unsigned char)std::lround(clampf01((p1[2] * 0.16f + 13.0f) / 255.0f) * 255.0f);
+    return pal;
+}
+
 void uploadTexture(Entry& entry) {
     if (entry.readyBytes.empty()) {
         entry.failed = true;
@@ -95,6 +256,8 @@ void uploadTexture(Entry& entry) {
         entry.failed = true;
         return;
     }
+    entry.palette = paletteFromPixels(pixels, width, height);
+    entry.hasPalette = true;
     GLuint texture = 0;
     glGenTextures(1, &texture);
     glBindTexture(GL_TEXTURE_2D, texture);
@@ -324,55 +487,315 @@ void boxBlurPass(unsigned char* rgba, int width, int height, int radius) {
     }
 }
 
-ImTextureID makeBlurredTexture(const std::string& path, const std::string& cacheKey) {
-    static std::map<std::string, ImTextureID> cache;
-    static std::set<std::string> failed;
-    auto it = cache.find(cacheKey);
-    if (it != cache.end()) return it->second;
-    if (failed.count(cacheKey) != 0) return (ImTextureID)0;
-    const std::vector<unsigned char> bytes = readWholeFile(path);
-    if (bytes.empty()) {
-        failed.insert(cacheKey);
-        return (ImTextureID)0;
-    }
+struct BlurJob {
+    std::mutex mutex;
+    std::thread worker;
+    bool running = false;
+    bool finished = false;
+    bool ok = false;
     int width = 0;
     int height = 0;
-    unsigned char* pixels = loadDownscaled(bytes, 1280, &width, &height);
-    if (pixels == nullptr) {
-        failed.insert(cacheKey);
-        return (ImTextureID)0;
-    }
-    const int radius = std::max(4, std::min(24, std::min(width, height) / 60));
-    boxBlurPass(pixels, width, height, radius);
-    boxBlurPass(pixels, width, height, radius);
+    std::string key;
+    std::vector<unsigned char> pixels;
+};
 
-    GLuint texture = 0;
-    glGenTextures(1, &texture);
-    glBindTexture(GL_TEXTURE_2D, texture);
+BlurJob& blurJob() {
+    static BlurJob job;
+    return job;
+}
+
+// 后台线程只做读文件 / 解码 / 模糊，Pixel 结果由主线程轮询后上传 GL 纹理
+void runBlurJob(BlurJob* job, std::string key, std::string path) {
+    std::vector<unsigned char> pixels;
+    int outW = 0;
+    int outH = 0;
+    bool ok = false;
+    const std::vector<unsigned char> bytes = readWholeFile(path);
+    if (!bytes.empty()) {
+        unsigned char* raw = loadDownscaled(bytes, 1280, &outW, &outH);
+        if (raw != nullptr) {
+            const int radius = std::max(4, std::min(24, std::min(outW, outH) / 60));
+            boxBlurPass(raw, outW, outH, radius);
+            boxBlurPass(raw, outW, outH, radius);
+            pixels.assign(raw, raw + (size_t)outW * (size_t)outH * 4);
+            free(raw);
+            ok = true;
+        }
+    }
+    std::lock_guard<std::mutex> lock(job->mutex);
+    job->ok = ok;
+    job->width = outW;
+    job->height = outH;
+    job->pixels = std::move(pixels);
+    job->key = std::move(key);
+    job->finished = true;
+}
+
+// 异步背景纹理：返回 0 表示正在加载或加载失败（调用方回退到封面氛围）
+ImTextureID backgroundTextureAsync(const std::string& path, const std::string& key) {
+    static std::string shownKey;
+    static ImTextureID shownTex = 0;
+    static std::string failedKey;
+    BlurJob& job = blurJob();
+    {
+        std::lock_guard<std::mutex> lock(job.mutex);
+        if (job.finished) {
+            job.finished = false;
+            if (job.worker.joinable()) job.worker.join();
+            if (job.ok) {
+                if (job.key == key) {
+                    if (shownTex != 0) {
+                        GLuint old = (GLuint)(intptr_t)shownTex;
+                        glDeleteTextures(1, &old);
+                        shownTex = 0;
+                    }
+                    GLuint texture = 0;
+                    glGenTextures(1, &texture);
+                    glBindTexture(GL_TEXTURE_2D, texture);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, job.width, job.height, 0, GL_RGBA,
+                                 GL_UNSIGNED_BYTE, job.pixels.data());
+                    shownTex = (ImTextureID)(intptr_t)texture;
+                    shownKey = job.key;
+                    AppLog::info("ImageCache", "模糊背景纹理 " + std::to_string(job.width) + "x" +
+                                                   std::to_string(job.height) + " " + path);
+                }
+            } else {
+                failedKey = job.key;
+                if (job.key == key) {
+                    AppLog::warn("ImageCache", "背景图片读取/解码失败，回退封面氛围：" + path);
+                }
+            }
+            job.pixels.clear();
+            job.pixels.shrink_to_fit();
+            job.running = false;
+        }
+        if (shownKey != key && !job.running && failedKey != key) {
+            job.running = true;
+            job.ok = false;
+            job.pixels.clear();
+            job.key = key;
+            job.worker = std::thread(runBlurJob, &job, key, path);
+        }
+    }
+    return shownKey == key ? shownTex : (ImTextureID)0;
+}
+
+
+}  // namespace
+
+namespace {
+
+uint64_t fileStampW(const std::wstring& path, uint64_t* outSize) {
+    WIN32_FILE_ATTRIBUTE_DATA data{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data)) return 0;
+    if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) return 0;
+    const uint64_t size = ((uint64_t)data.nFileSizeHigh << 32) | (uint64_t)data.nFileSizeLow;
+    if (outSize != nullptr) *outSize = size;
+    const uint64_t stamp = ((uint64_t)data.ftLastWriteTime.dwHighDateTime << 32) | (uint64_t)data.ftLastWriteTime.dwLowDateTime;
+    return stamp;
+}
+
+void uploadRawTexture(GLuint* texture, int width, int height, const unsigned char* pixels) {
+    glGenTextures(1, texture);
+    glBindTexture(GL_TEXTURE_2D, *texture);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
-    free(pixels);
-    cache[cacheKey] = (ImTextureID)(intptr_t)texture;
-    AppLog::info("ImageCache", "模糊背景纹理 " + std::to_string(width) + "x" +
-                                   std::to_string(height) + " " + path);
-    return cache[cacheKey];
 }
 
 }  // namespace
 
-ImTextureID BlurredWallpaperTexture() {
-    const std::wstring path = readWallpaperPathW();
-    if (path.empty()) return (ImTextureID)0;
-    const std::string utf8 = wideToUtf8Local(path);
-    return makeBlurredTexture(utf8, "wallpaper:" + utf8);
+ColorPalette PaletteForCover(const std::string& coverUrl, const std::string& coverPath,
+                             const std::string& seed) {
+    std::lock_guard<std::mutex> lock(gMutex);
+    if (!coverPath.empty()) {
+        auto it = gEntries.find("path:" + coverPath);
+        if (it != gEntries.end() && it->second.hasPalette) return it->second.palette;
+    }
+    if (!coverUrl.empty()) {
+        auto it = gEntries.find(coverUrl);
+        if (it != gEntries.end() && it->second.hasPalette) return it->second.palette;
+    }
+    return fallbackPalette(seed);
 }
 
-ImTextureID BlurredImageTexture(const std::string& path) {
-    if (path.empty()) return (ImTextureID)0;
-    return makeBlurredTexture(path, "image:" + path);
+ImTextureID AmbienceTexture(const ColorPalette& palette, const std::string& styleIn) {
+    static std::map<std::string, ImTextureID> cache;
+    static std::vector<std::string> order;
+    const std::string style = (styleIn == "mist" || styleIn == "aurora") ? styleIn : "silk";
+    char key[128];
+    std::snprintf(key, sizeof(key), "%s:%02x%02x%02x:%02x%02x%02x:%02x%02x%02x:%02x%02x%02x",
+                  style.c_str(), palette.a[0], palette.a[1], palette.a[2], palette.b[0], palette.b[1],
+                  palette.b[2], palette.c[0], palette.c[1], palette.c[2], palette.d[0], palette.d[1],
+                  palette.d[2]);
+    auto found = cache.find(key);
+    if (found != cache.end()) return found->second;
+    constexpr int kW = 480;
+    constexpr int kH = 270;
+    std::vector<unsigned char> pixels((size_t)kW * kH * 4);
+    const float a[3] = {(float)palette.a[0], (float)palette.a[1], (float)palette.a[2]};
+    const float b[3] = {(float)palette.b[0], (float)palette.b[1], (float)palette.b[2]};
+    const float c[3] = {(float)palette.c[0], (float)palette.c[1], (float)palette.c[2]};
+    const float d[3] = {(float)palette.d[0], (float)palette.d[1], (float)palette.d[2]};
+    auto glow = [](float fx, float fy, float cx, float cy, float rad) {
+        const float dx = (fx - cx) / rad, dy = (fy - cy) / rad;
+        return std::exp(-(dx * dx + dy * dy));
+    };
+    const float kTwoPi = 6.28318530718f;
+    for (int y = 0; y < kH; ++y) {
+        const float fy = (y + 0.5f) / (float)kH;
+        for (int x = 0; x < kW; ++x) {
+            const float fx = (x + 0.5f) / (float)kW;
+            // 暗底：从主色暗部向更暗处过渡，让整个画面保持"封面取色"统一感
+            float r = d[0] * (0.72f + 0.32f * (1.0f - fy)) + 4.0f;
+            float g = d[1] * (0.72f + 0.32f * (1.0f - fy)) + 3.0f;
+            float bl = d[2] * (0.72f + 0.32f * (1.0f - fy)) + 5.0f;
+            const float g1 = glow(fx, fy, 0.16f, 0.28f, 0.42f);
+            const float g2 = glow(fx, fy, 0.84f, 0.22f, 0.44f);
+            const float g3 = glow(fx, fy, 0.55f, 0.98f, 0.52f);
+            r += a[0] * g1 * 0.46f + b[0] * g2 * 0.36f + c[0] * g3 * 0.26f;
+            g += a[1] * g1 * 0.46f + b[1] * g2 * 0.36f + c[1] * g3 * 0.26f;
+            bl += a[2] * g1 * 0.46f + b[2] * g2 * 0.36f + c[2] * g3 * 0.26f;
+            if (style == "silk") {
+                const float phase = (fx * 1.9f + fy * 2.6f + std::sin(fy * 5.0f + 0.6f) * 0.42f) * kTwoPi;
+                const float ribbon = std::pow(std::max(0.0f, std::sin(phase + 0.6f)), 7.0f);
+                const float env = std::exp(-((fx - 0.70f) * (fx - 0.70f) / 0.17f + (fy - 0.38f) * (fy - 0.38f) / 0.13f));
+                const float light = ribbon * env * 0.40f;
+                r += (a[0] * 0.45f + 255.0f * 0.55f) * light;
+                g += (a[1] * 0.45f + 255.0f * 0.55f) * light;
+                bl += (a[2] * 0.45f + 255.0f * 0.55f) * light;
+                const float phase2 = (fx * 2.9f - fy * 1.8f + 1.05f + std::sin(fy * 3.1f) * 0.30f) * kTwoPi;
+                const float ribbon2 = std::pow(std::max(0.0f, std::sin(phase2)), 9.0f);
+                const float env2 = std::exp(-((fx - 0.24f) * (fx - 0.24f) / 0.12f + (fy - 0.72f) * (fy - 0.72f) / 0.10f));
+                const float light2 = ribbon2 * env2 * 0.24f;
+                r += (b[0] * 0.5f + 255.0f * 0.5f) * light2;
+                g += (b[1] * 0.5f + 255.0f * 0.5f) * light2;
+                bl += (b[2] * 0.5f + 255.0f * 0.5f) * light2;
+            } else if (style == "mist") {
+                const float n1 = 0.5f + 0.25f * std::sin((fx * 1.8f + fy * 1.1f + 0.2f) * kTwoPi) +
+                                 0.25f * std::sin((fx * 2.7f - fy * 1.6f + 0.6f) * kTwoPi);
+                const float fog = clampf01(n1) * (0.35f + 0.45f * (1.0f - fy));
+                r += (a[0] * 0.6f + b[0] * 0.4f) * fog * 0.26f;
+                g += (a[1] * 0.6f + b[1] * 0.4f) * fog * 0.26f;
+                bl += (a[2] * 0.6f + b[2] * 0.4f) * fog * 0.26f;
+                const float cloud = std::exp(-((fx - 0.68f) * (fx - 0.68f) / 0.12f + (fy - 0.30f) * (fy - 0.30f) / 0.08f));
+                r += 255.0f * cloud * 0.10f;
+                g += 255.0f * cloud * 0.10f;
+                bl += 255.0f * cloud * 0.10f;
+            } else {
+                const float wave = std::sin((fx * 2.5f + std::sin(fy * 3.0f + fx * 1.3f) * 0.55f + 0.25f) * kTwoPi);
+                const float curtain = std::pow(std::max(0.0f, wave), 3.0f) * (0.35f + 0.65f * (1.0f - fy));
+                r += a[0] * curtain * 0.34f + c[0] * curtain * 0.22f;
+                g += a[1] * curtain * 0.34f + c[1] * curtain * 0.22f + 30.0f * curtain * 0.18f;
+                bl += a[2] * curtain * 0.34f + c[2] * curtain * 0.22f;
+                const float wave2 = std::sin((fx * 3.6f - fy * 1.2f + 0.55f) * kTwoPi);
+                const float curtain2 = std::pow(std::max(0.0f, wave2), 5.0f) * (0.25f + 0.55f * (1.0f - fy));
+                r += c[0] * curtain2 * 0.28f;
+                g += (c[1] * 0.6f + 140.0f * 0.4f) * curtain2 * 0.28f;
+                bl += (c[2] * 0.6f + 190.0f * 0.4f) * curtain2 * 0.28f;
+            }
+            const float dx = fx - 0.5f, dy = fy - 0.5f;
+            const float vig = std::max(0.42f, 1.0f - 0.68f * (dx * dx * 1.25f + dy * dy * 1.5f));
+            r *= vig; g *= vig; bl *= vig;
+            const float grain = ((float)((x * 37 + y * 91 + (x ^ y) * 7) & 15) / 15.0f - 0.5f) * 3.5f;
+            const size_t off = ((size_t)y * kW + x) * 4;
+            pixels[off + 0] = (unsigned char)std::lround(std::max(0.0f, std::min(255.0f, r + grain)));
+            pixels[off + 1] = (unsigned char)std::lround(std::max(0.0f, std::min(255.0f, g + grain)));
+            pixels[off + 2] = (unsigned char)std::lround(std::max(0.0f, std::min(255.0f, bl + grain)));
+            pixels[off + 3] = 255;
+        }
+    }
+    GLuint texture = 0;
+    uploadRawTexture(&texture, kW, kH, pixels.data());
+    const ImTextureID id = (ImTextureID)(intptr_t)texture;
+    cache[key] = id;
+    order.push_back(key);
+    while (order.size() > 20) {
+        const std::string victim = order.front();
+        order.erase(order.begin());
+        auto it = cache.find(victim);
+        if (it != cache.end()) {
+            GLuint old = (GLuint)(intptr_t)it->second;
+            if (old != 0) glDeleteTextures(1, &old);
+            cache.erase(it);
+        }
+    }
+    return id;
 }
+
+ImTextureID WallpaperBackgroundTexture() {
+    static std::string lastKey;
+    static std::string pollPath;
+    static std::string pollKey;
+    static ImTextureID lastTex = 0;
+    static uint64_t nextCheck = 0;
+    if (!lastKey.empty() && lastTex == 0) {
+        lastTex = backgroundTextureAsync(pollPath, pollKey);
+        if (lastTex != 0) return lastTex;
+    }
+    const uint64_t now = GetTickCount64();
+    if (now < nextCheck) return lastTex;
+    nextCheck = now + 800;
+    const std::wstring path = readWallpaperPathW();
+    if (path.empty()) {
+        lastKey.clear();
+        lastTex = 0;
+        return 0;
+    }
+    uint64_t size = 0;
+    const uint64_t stamp = fileStampW(path, &size);
+    if (stamp == 0) {
+        lastKey.clear();
+        lastTex = 0;
+        return 0;
+    }
+    const std::string utf8 = wideToUtf8Local(path);
+    const std::string key = utf8 + "|" + std::to_string(stamp) + "|" + std::to_string(size);
+    if (key != lastKey) {
+        lastKey = key;
+        pollPath = utf8;
+        pollKey = "wallpaper:" + key;
+        lastTex = backgroundTextureAsync(pollPath, pollKey);
+    }
+    return lastTex;
+}
+
+ImTextureID ImageBackgroundTexture(const std::string& path) {
+    static std::string lastKey;
+    static std::string pollKey;
+    static ImTextureID lastTex = 0;
+    if (!lastKey.empty() && lastTex == 0) {
+        lastTex = backgroundTextureAsync(path, pollKey);
+    }
+    if (path.empty()) {
+        lastKey.clear();
+        lastTex = 0;
+        return 0;
+    }
+    const std::wstring wide = utf8ToWide(path);
+    uint64_t size = 0;
+    const uint64_t stamp = fileStampW(wide, &size);
+    if (stamp == 0) {
+        lastKey.clear();
+        lastTex = 0;
+        return 0;
+    }
+    const std::string key = path + "|" + std::to_string(stamp) + "|" + std::to_string(size);
+    if (key != lastKey) {
+        lastKey = key;
+        pollKey = "image:" + key;
+        lastTex = backgroundTextureAsync(path, pollKey);
+    }
+    return lastTex;
+}
+ImTextureID BlurredWallpaperTexture() { return WallpaperBackgroundTexture(); }
+
+ImTextureID BlurredImageTexture(const std::string& path) { return ImageBackgroundTexture(path); }
 
 }  // namespace Ui

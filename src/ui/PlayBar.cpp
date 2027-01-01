@@ -39,6 +39,12 @@ const char* modeName(int mode) {
     }
 }
 
+std::string speedLabel(float rate) {
+    char buffer[16];
+    std::snprintf(buffer, sizeof(buffer), "%g×", (double)rate);
+    return buffer;
+}
+
 }  // namespace
 
 void DrawPlayBar(const PlayBarData& data, PlayBarActions* actions, float width, float height) {
@@ -87,7 +93,7 @@ void DrawPlayBar(const PlayBarData& data, PlayBarActions* actions, float width, 
 
     // ---------------- 中：控制 + 进度 ----------------
     const float centerX = width / 2.0f;
-    const float controlsWidth = 238.0f;
+    const float controlsWidth = 244.0f;
     const float controlsLeft = centerX - controlsWidth / 2.0f;
     // 图标按钮的字形在行框里偏上（字体 ascent），所以命中框要比播放键的 y 再往下挪一点，
     // 视觉上才和其它元素同一条水平中心线（用户反馈的「除播放键外按钮偏上」）。
@@ -105,6 +111,58 @@ void DrawPlayBar(const PlayBarData& data, PlayBarActions* actions, float width, 
     if (IconButton("next", Icons::SkipNext, 32.0f, 20.0f, Colors::Text, false, data.hasMedia, "下一首")) {
         actions->next = true;
     }
+
+    // 倍速：紧凑胶囊显示当前倍速，点开选档位；保持音调开关放在同一个菜单里，默认开。
+    const std::string speedText = speedLabel(data.playbackRate);
+    const float speedLabelWidth = MeasureText(GetFonts().small, FontSize::Small, speedText);
+    const float speedWidth = speedLabelWidth + 16.0f;
+    const float speedX = controlsLeft + controlsWidth - speedWidth;
+    const float speedY = 15.0f;
+    ImGui::PushID("speed_chip");
+    ImGui::SetCursorPos(ImVec2(speedX, speedY));
+    const bool speedClicked = ImGui::InvisibleButton("##speed", ImVec2(speedWidth, 24.0f));
+    const bool speedHovered = ImGui::IsItemHovered();
+    if (speedHovered) {
+        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        if (ImGui::BeginTooltip()) {
+            ImGui::Text("倍速 %s · %s", speedText.c_str(),
+                        data.preservePitch ? "保持音调" : "随速度变调");
+            ImGui::EndTooltip();
+        }
+    }
+    draw->AddRectFilled(abs(speedX, speedY), abs(speedX + speedWidth, speedY + 24.0f),
+                        speedHovered ? Colors::Hover : Colors::TagBg, 11.0f);
+    draw->AddText(GetFonts().small, FontSize::Small,
+                  abs(speedX + (speedWidth - speedLabelWidth) * 0.5f, speedY + 3.0f),
+                  Colors::Text2, speedText.c_str());
+    if (speedClicked) ImGui::OpenPopup("speed_menu");
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, Ui::Vec4(Ui::Colors::Dialog));
+    ImGui::PushStyleColor(ImGuiCol_Text, Ui::Vec4(Ui::Colors::Text));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 8.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6.0f, 10.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10.0f, 6.0f));
+    if (ImGui::BeginPopup("speed_menu")) {
+        for (float option : kPlaybackRateOptions) {
+            std::string label = speedLabel(option);
+            if (option == 1.0f) label += "（正常）";
+            if (ImGui::Selectable(label.c_str(), std::fabs(option - data.playbackRate) < 0.001f)) {
+                actions->playbackRateSelected = true;
+                actions->playbackRate = option;
+                ImGui::CloseCurrentPopup();
+            }
+        }
+        ImGui::Separator();
+        bool preserve = data.preservePitch;
+        if (ImGui::Checkbox("保持音调（不变调）", &preserve)) {
+            actions->preservePitchChanged = true;
+            actions->preservePitch = preserve;
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("取消勾选后，变速会同时改变音调");
+        ImGui::EndPopup();
+    }
+    ImGui::PopStyleVar(3);
+    ImGui::PopStyleColor(2);
+    ImGui::PopID();
 
     // 进度条（拖动中只改预览，松手才 seek；和 Java 版 BmSlider 的行为一致）
     static bool seeking = false;
@@ -146,10 +204,13 @@ void DrawPlayBar(const PlayBarData& data, PlayBarActions* actions, float width, 
     const float progressCenterY = 50.0f + 7.0f;       // 进度条中心（局部 y=57）
     const float rightCenterY = (controlsCenterY + progressCenterY) * 0.5f - 4.0f;  // 38（用户要求再上移一点）
 
-    // 音质档位（仅在线曲目）：进度条和音量组之间的空档里放一个小胶囊
+    // 音质胶囊：在线曲目可点开档位菜单；本地/缓存曲目只读显示自动识别的音质。
     if (data.showQuality) {
+        const bool local = data.qualityLocal;
+        const std::string label = local ? (data.qualityLabel.empty() ? "本地" : data.qualityLabel)
+                                        : data.qualityLabel;
         // 胶囊宽度按文字自适应（之前固定 66px，短档位会多出一截空白）
-        const float labelWidth = MeasureText(GetFonts().small, FontSize::Small, data.qualityLabel);
+        const float labelWidth = MeasureText(GetFonts().small, FontSize::Small, label);
         float chipWidth = 14.0f + labelWidth + 14.0f;
         const float maxChipWidth = rightLeft - (progressRight + 8.0f) - 6.0f;
         if (chipWidth > maxChipWidth) chipWidth = maxChipWidth;
@@ -160,39 +221,50 @@ void DrawPlayBar(const PlayBarData& data, PlayBarActions* actions, float width, 
         ImGui::SetCursorPos(ImVec2(chipX, chipY));
         const bool qualityClicked = ImGui::InvisibleButton("##quality", ImVec2(chipWidth, chipHeight));
         const bool qualityHovered = ImGui::IsItemHovered();
-        if (qualityHovered) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        if (!local && qualityHovered) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
         draw->AddRectFilled(abs(chipX, chipY), abs(chipX + chipWidth, chipY + chipHeight),
                             qualityHovered ? Colors::Hover : Colors::TagBg, 11.0f);
         // 文字水平居中（不再画下拉三角，右侧不会再多出一块空白）
-        TextEllipsis(data.qualityLabel, labelWidth + 1.0f, GetFonts().small, Colors::Text2,
+        TextEllipsis(label, labelWidth + 1.0f, GetFonts().small, Colors::Text2,
                      abs(chipX + (chipWidth - labelWidth) * 0.5f, chipY + 3.0f));
-        if (qualityClicked) ImGui::OpenPopup("quality_menu");
-        ImGui::PushStyleColor(ImGuiCol_PopupBg, Ui::Vec4(Ui::Colors::Dialog));
-        ImGui::PushStyleColor(ImGuiCol_Text, Ui::Vec4(Ui::Colors::Text));
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 8.0f));
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6.0f, 10.0f));
-        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10.0f, 6.0f));
-        if (ImGui::BeginPopup("quality_menu")) {
-            struct QualityOption {
-                int id;
-                const char* label;
-            };
-            const QualityOption options[] = {
-                {0, "自动（推荐）"}, {30280, "192K"},   {30232, "132K"},
-                {30216, "64K"},      {30251, "Hi-Res 无损"}, {30250, "杜比全景声"},
-            };
-            for (const QualityOption& option : options) {
-                const bool selected = option.id == data.qualityId;
-                if (ImGui::Selectable(option.label, selected)) {
-                    actions->qualitySelected = true;
-                    actions->qualityId = option.id;
-                    ImGui::CloseCurrentPopup();
-                }
+        if (local) {
+            // 本地音质只展示：悬停看编码/码率/采样率/位深，不弹出在线档位菜单。
+            if (qualityHovered && !data.qualityTooltip.empty()) {
+                ImGui::BeginTooltip();
+                ImGui::PushTextWrapPos(ImGui::GetFontSize() * 24.0f);
+                ImGui::TextUnformatted(data.qualityTooltip.c_str());
+                ImGui::PopTextWrapPos();
+                ImGui::EndTooltip();
             }
-            ImGui::EndPopup();
+        } else {
+            if (qualityClicked) ImGui::OpenPopup("quality_menu");
+            ImGui::PushStyleColor(ImGuiCol_PopupBg, Ui::Vec4(Ui::Colors::Dialog));
+            ImGui::PushStyleColor(ImGuiCol_Text, Ui::Vec4(Ui::Colors::Text));
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 8.0f));
+            ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6.0f, 10.0f));
+            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10.0f, 6.0f));
+            if (ImGui::BeginPopup("quality_menu")) {
+                struct QualityOption {
+                    int id;
+                    const char* label;
+                };
+                const QualityOption options[] = {
+                    {0, "自动（推荐）"}, {30280, "192K"},   {30232, "132K"},
+                    {30216, "64K"},      {30251, "Hi-Res 无损"}, {30250, "杜比全景声"},
+                };
+                for (const QualityOption& option : options) {
+                    const bool selected = option.id == data.qualityId;
+                    if (ImGui::Selectable(option.label, selected)) {
+                        actions->qualitySelected = true;
+                        actions->qualityId = option.id;
+                        ImGui::CloseCurrentPopup();
+                    }
+                }
+                ImGui::EndPopup();
+            }
+            ImGui::PopStyleVar(3);
+            ImGui::PopStyleColor(2);
         }
-        ImGui::PopStyleVar(3);
-        ImGui::PopStyleColor(2);
         ImGui::PopID();
     }
 

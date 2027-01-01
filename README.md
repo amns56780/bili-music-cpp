@@ -1,4 +1,4 @@
-# bilimusic · C++ 桌面版 v1.2.2
+# bilimusic · C++ 桌面版 v1.3.0
 
 > 这是 [bilimusic](https://github.com/amns56780/bili-music) 桌面端的 **C++ 重写版**，目前是本机日常使用的版本。
 > 原来的 Kotlin / Compose 版本继续维护、不受影响；这里是并行的原生实现，两者共用同一份用户数据。
@@ -11,7 +11,7 @@
 
 ## 当前状态
 
-**M1–M5 全部完成，版本 v1.2.2，可日常使用。**
+**M1–M5 全部完成，版本 v1.3.0，可日常使用。**
 
 > 接手这个项目请先读 **[docs/HANDOVER-AI.md](docs/HANDOVER-AI.md)** —— 环境 / 发版流程 / 架构地图 / 六个已修 bug 的根因 / 红线清单 / 调试手册全在里面。
 > 项目根目录已迁到 **F:/BiliMusic**（2026-11-08），搬家与清理记录见 [../MIGRATION-2026-11-08.md](../MIGRATION-2026-11-08.md)。
@@ -33,7 +33,7 @@
 - 无边框自绘窗口：标题栏 `WM_NCHITTEST` 返回 `HTCAPTION` 交系统 modal 拖动，四边/四角返回 `HT*` 原生缩放，`WM_GETMINMAXINFO` 最大化不盖任务栏
 - 深色主题（`ui/Theme`）、Material Icons 合并进正文、微软雅黑 Bold、行高与表格同步
 - **彩色 emoji**：`ui/EmojiAtlas` 用 WIC + Direct2D + DirectWrite 把 Segoe UI Emoji 光栅化成 GL 纹理，富文本路径（`buildRichItems` / `drawRichTextImpl`）按字形混排彩色 emoji 与图标
-- 侧栏可整体折叠（标题栏箭头 / `Ctrl+B`，带宽度动画、状态记忆）；底部「功能」入口可单独折叠；每行右侧 `?` 按钮带说明 tooltip
+- 侧栏可整体折叠（标题栏箭头 / `Ctrl+B`，带宽度动画、状态记忆）；底部为 4 列 × 2 行常驻平铺工具条（正在播放 / 本地音乐 / 输出设备 / 游戏放歌 / 背景 / 播放缓存 / 导入歌单 / 设置，图标 + 标签、悬停说明与导入角标）；每行右侧 `?` 按钮带说明 tooltip
 
 ### 登录与在线播放
 
@@ -59,22 +59,34 @@
 - 系统托盘：显示 / 播放暂停 / 上一首 / 下一首 / 退出；关闭按钮收进托盘，托盘退出才真退出
 - 全局键盘钩子：媒体键 + `Ctrl+Alt+Space` / `←` / `→` + `Ctrl+Alt+H`（窗口隐藏也生效）
 - 窗口内快捷键：空格、`←`/`→` 快退快进 3s、`[`/`]` 上一首/下一首（沉浸模式同）
-- 沉浸模式：点播放条封面自下而上滑入、桌面壁纸高斯模糊背景、全屏按钮、真实频谱（WASAPI loopback + 1024 点 FFT）、鼠标 3s 空闲隐藏、`Esc` 关闭
-- 沉浸音量：鼠标悬停右上角音量按钮自动展开音量条（滑入动画，离开后延迟收起），可直接拖动滑条或滚轮 ±1%；滚轮只在音量按钮/音量条区域生效，不再影响其它位置
+- 沉浸模式：点播放条封面或侧栏「正在播放」自下而上滑入；背景随所选壁纸/氛围渲染；顶部标签（正在播放 / 待播清单 / 歌曲信息）、全屏、输出设备、齿轮「沉浸设置」；真实频谱（WASAPI loopback + 1024 点 FFT）；5 秒无操作后顶部栏与未保留的右侧卡片渐隐，左侧播放器常驻并缓慢移到窗口中央（可在沉浸设置中勾选「保留右侧卡片」/「空闲时不居中」）；`Esc` 关闭
+- 沉浸音量：鼠标位于喇叭 / 音量条 / 百分比区域时可直接滚轮调节并持久化（`desktop.volume`），也可拖动滑条；喇叭、音量条、百分比垂直居中对齐
 - 播放队列面板、定时关闭（15–120 分钟）、输出设备选择、防熄屏（`SetThreadExecutionState`）
 - **整首缓存 + 预取下一首**：后台把整首音频下载到 `~/.bilimusic/cache`，完成后切本地播放（seek 秒响应），并预取紧随其后的一首；侧栏「播放缓存」可开关整首缓存、立即缓存、清除缓存
 - 窗口位置/大小 + 音量记忆；空闲时播放条显示 BM 图标
 
 ### 分发
 
-- 内置 VLC（`libvlc` + `libvlccore` + 369 个 plugins，约 135MB）
-- 免安装 zip（60.6MB）+ NSIS 安装向导（32.1MB，Modern UI 2 简体中文，按用户安装免 UAC，可选桌面快捷方式，注册卸载项）
-- 实测：启动 **0.66–0.81s**、Working Set **215–241MB**、exe **5.65MB**
+- 内置 VLC（`libvlc` + `libvlccore` + 369 个 plugins，约 135MB）；安装包附带官方 VB-CABLE 驱动包（游戏内放歌可选安装）
+- 免安装 zip（65.3MB）+ NSIS 安装向导（34.3MB，Modern UI 2 简体中文，按用户安装免 UAC，可选桌面快捷方式，注册卸载项）
+- exe 约 **6.58MB**（v1.3.0，安装载荷 406 个文件）；历史启动/内存实测见 docs/HANDOVER-AI.md
 
 ## 版本号规则
 
 `major.minor.patch`，**逢十进一**：patch 走到 9 之后进位到 minor（`1.1.9 → 1.2.0`），minor 到 9 之后进位到 major。
 单一来源是 `CMakeLists.txt` 里的 `project(bilimusic_cpp VERSION x.y.z)`，安装包、exe 资源、关于页都从它取值。
+
+## v1.3.0 新增（Aurora Glass 界面 / 沉浸式完善 / 本机 WE 视频壁纸）
+
+- **界面重做**：主界面改为氛围/壁纸背景（丝绸、烟雾、极光、桌面壁纸、本地图片、Wallpaper Engine 壁纸）；侧栏底部改为常驻平铺工具条（正在播放、本地音乐、输出设备、游戏放歌、背景、播放缓存、导入歌单、设置）；新增「背景」快速选择面板（含「正在播放页显示频谱」开关）。
+- **玻璃二级菜单**：弹窗/菜单弹出时菜单外整屏高斯模糊并压暗，菜单本身是透出模糊后当前背景的半透明玻璃，带细高光边线与外侧柔和投影；按钮改为中性玻璃（危险操作保留红色）。修复悬停文字提示框被误当作二级菜单触发整屏模糊，以及模态弹窗遮罩泛白（ImGui 1.93 默认浅灰白压暗改为黑色）的问题。
+- **沉浸式正在播放页**：封面取色背景 + 三标签右侧舞台（正在播放：真实频谱与音质/音频参数/当前歌单/播放模式卡片；待播清单；歌曲信息）；5 秒无操作后顶部栏与右侧卡片渐隐，左侧播放器（封面、标题/UP主、音质、进度、播放控制、音量）常驻，并在顶部栏隐去后缓慢移到窗口中央；交互时渐显并回位，鼠标停在居中播放器上可继续操作。
+- **沉浸设置**：顶部齿轮弹层提供「保留右侧卡片」与「空闲时不居中」两个开关（独立、均持久化、默认关闭）；开启保留右侧卡片时右侧卡片常驻、仅顶部栏渐隐；开启空闲时不居中时播放器留在左侧原位。
+- **沉浸式细节**：音量区恢复滚轮调节（滑条/百分比/设置同步）；喇叭与音量条、百分比对齐；删除封面后两个装饰圆圈；全屏/大窗口时视频背景按显示尺寸自动提升输出分辨率（1280×800 / 1600×900 / 1920×1080 三档）。
+
+- **本机 Wallpaper Engine 壁纸库**：只读扫描工坊 431960、myprojects、defaultprojects；视频壁纸用内置 libVLC 静音循环播放，可作主界面与正在播放页背景，隐藏/最小化暂停、切走释放、重启恢复、缺失路径回退；场景/网页/预设暂不独立支持并在选择器中标记原因。
+- **同批功能**：本地音质胶囊（编码 / 码率 / 采样率 / 位深）、本地音乐扫描、单曲剪贴板识别、倍速与保持音调、整首缓存 / 预取 / 下载、游戏内放歌（虚拟麦克风 BILIMUSIC，可选安装官方 VB-CABLE）、收藏夹 / UP 主 / 合集 / 视频链接 / 分享码导入、歌单拖动排序与撤销、定时关闭、输出设备切换。
+- 版本号 `1.2.2 → 1.3.0`；Android 未改。
 
 ## v1.2.2 新增（实时轮转日志）
 
@@ -242,7 +254,7 @@ v1.0.10/v1.1.0 那版的修法不够——实测**同一进程里一旦建过 ao
 | 进度条大跨度 seek 回弹 | `requestSeekPreview()` 预览保持 15s；1.2s 未动重试；3s 未动重载媒体；失败提示「这个位置暂时不能跳转」 |
 | 彩色 emoji | `ui/EmojiAtlas`（D2D/DWrite 光栅化）+ `Components` 富文本，`TextEllipsis`/`drawTextAt` 走富文本 |
 | 输出设备枚举兜底 | `VlcEngine::audioOutputDevices()` 在 VLC 枚举失败时用 `IMMDeviceEnumerator` 兜底；`applyOutputDevice()` 写 mmdevice endpoint id |
-| 侧栏折叠 + 每行 `?` 提示 | `Sidebar` 的 `actionsExpanded` 分支与 Info 按钮；状态存 `ui.sidebar_actions_expanded` |
+| 侧栏折叠 + 每行 `?` 提示 | 整栏折叠（`ui.sidebar_collapsed`）；底部 4×2 平铺工具条（正在播放/本地音乐/输出设备/游戏放歌/背景/播放缓存/导入歌单/设置）；每行 Info 提示保留 |
 | 任务栏图标 / AUMID | 数字图标 ID + `SetCurrentProcessExplicitAppUserModelID` |
 | NSIS 现代化安装器 | 替换 7zSD SFX（自定义 SFX 曾被卡巴斯基删文件），MUI2 + 中文 + 品牌图 |
 | 整首缓存开关 | `audio.full_cache` |
@@ -317,9 +329,12 @@ src/
     Components.{h,cpp}        控件库 + 富文本绘制（emoji 纹理）
     Icons.h                   Material Icons 码点
     TitleBar / WindowFrame    自绘标题栏 + Win32 原生拖动/缩放
-    Sidebar.{h,cpp}           侧栏（折叠 + 底部功能入口 + 说明提示）
+    Sidebar.{h,cpp}           侧栏（整栏折叠 + 底部 4×2 平铺工具条 + 说明提示）
     PlaylistPage.{h,cpp}      歌单页 + 曲目表 + 多选 + 菜单
     PlayBar.{h,cpp}           底部播放条
+    MenuBlur.{h,cpp}          二级菜单玻璃后处理（main/popup 双层 FBO 高斯模糊）
+    WeWallpaper.{h,cpp}       本机 Wallpaper Engine 壁纸扫描 + libVLC 视频背景
+    WebSceneWallpaper.{h,cpp} WebView2 + WebWallGL Scene 原型（仅环境变量开启）
     ImageCache.{h,cpp}        封面下载 + GL 纹理 + 桌面壁纸高斯模糊
     EmojiAtlas.{h,cpp}        彩色 emoji 纹理缓存（D2D/DWrite）
     AppIcon.h                 内嵌多尺寸 BM 图标

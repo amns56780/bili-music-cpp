@@ -18,7 +18,26 @@ bool CoverTextureSize(ImTextureID texture, int* width, int* height);
 // BM 应用图标纹理（底部播放条空闲时显示）
 ImTextureID AppIconTexture();
 
-// 沉浸模式背景：桌面壁纸 / 指定图片，做高斯近似模糊后返回纹理（失败返回 0）
+// 封面主色：a 主色 / b 辅色 / c 对比色 / d 暗底；封面未就绪或没有封面时按 seed 返回稳定备用配色。
+struct ColorPalette {
+    unsigned char a[3];
+    unsigned char b[3];
+    unsigned char c[3];
+    unsigned char d[3];
+};
+ColorPalette PaletteForCover(const std::string& coverUrl, const std::string& coverPath,
+                             const std::string& seed);
+
+// 封面取色的程序化氛围背景纹理（style: "silk" / "mist" / "aurora"）。
+ImTextureID AmbienceTexture(const ColorPalette& palette, const std::string& style);
+
+// 背景图片纹理（带模糊，失败返回 0）：
+// - 桌面壁纸：读取当前 Windows 壁纸，并在路径/文件变化时自动刷新
+// - 本地图片：读取指定路径，并在文件变化时刷新
+ImTextureID WallpaperBackgroundTexture();
+ImTextureID ImageBackgroundTexture(const std::string& path);
+
+// 旧接口保留（等价于新的带刷新版本）
 ImTextureID BlurredWallpaperTexture();
 ImTextureID BlurredImageTexture(const std::string& path);
 

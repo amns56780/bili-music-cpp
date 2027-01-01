@@ -21,6 +21,12 @@ bool httpGet(const std::string& url,
              HttpResponse* response, std::string* error,
              size_t maxBytes = 8u * 1024u * 1024u);
 
+// 手动跟随 HTTP 3xx 重定向（WinHTTP 重定向策略设为 NEVER，逐跳读取 Location）。
+// 用于解析 b23.tv 短链：finalUrl 为最终地址；body 仅保留非重定向响应的前 128 KiB，
+// 供短链页面用 meta refresh/脚本二次跳转时兜底找 BV 号。返回是否成功拿到最终响应。
+bool resolveRedirects(const std::string& url, std::string* finalUrl, std::string* body,
+                      std::string* error, int maxHops = 6);
+
 std::string urlEncode(const std::string& value);
 
 }  // namespace net

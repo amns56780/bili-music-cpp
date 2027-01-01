@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 // 与 Java 版共用同一份数据文件：%USERPROFILE%\.bilimusic\playlists.json
@@ -84,6 +85,8 @@ public:
     bool setPlaylistCover(int64_t id, const std::string& coverUrl, const std::string& coverPath);
     bool setSongLocalPath(int64_t songId, const std::string& localPath);
     bool setSongCover(int64_t songId, const std::string& coverUrl);
+    // 批量回填本地音频时长（只更新缺失/不同的条目，整批只落盘一次）
+    int setSongDurations(const std::vector<std::pair<int64_t, int64_t>>& updates);
     // 拖动排序：歌单内曲目（newIndex 为 0 基目标位置，会自动重排 sortOrder）
     bool moveSongWithinPlaylist(int64_t songId, int newIndex);
     // 拖动排序：歌单顺序（playlists.json 里数组顺序即显示顺序）

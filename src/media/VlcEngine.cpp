@@ -1,5 +1,7 @@
 #include "media/VlcEngine.h"
 
+#include "media/PcmSink.h"
+
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -102,6 +104,11 @@ std::vector<std::pair<std::string, std::string>> enumerateWasapiRenderDevices() 
     return result;
 }
 
+int vlcVolumeForUi(int percent) {
+    const float level = media::AppVolume::uiToLevel(percent);
+    return (int)std::lround(100.0f * std::cbrt(level));
+}
+
 void appendError(std::string* error, const std::string& text) {
     if (!error) return;
     if (!error->empty()) *error += "\n";
@@ -119,6 +126,12 @@ void resolveSymbol(HMODULE module, const char* name, T& target, bool& ok, std::s
 
 }  // namespace
 
+using VlcAudioPlayCb = void (*)(void*, const void*, unsigned, int64_t);
+using VlcAudioPtsCb = void (*)(void*, int64_t);
+using VlcAudioDrainCb = void (*)(void*);
+using VlcAudioSetFormatFn = void (*)(void*, const char*, unsigned, unsigned);
+using VlcAudioSetCallbacksFn = void (*)(void*, VlcAudioPlayCb, VlcAudioPtsCb, VlcAudioPtsCb, VlcAudioPtsCb, VlcAudioDrainCb, void*);
+
 struct VlcEngine::Api {
     void* (*libvlc_new)(int argc, const char* const* argv);
     void (*libvlc_release)(void* instance);
@@ -127,6 +140,7 @@ struct VlcEngine::Api {
     void* (*libvlc_media_new_location)(void* instance, const char* path);
     void (*libvlc_media_add_option)(void* media, const char* options);
     void (*libvlc_media_release)(void* media);
+    void* (*libvlc_media_duplicate)(void* media);
     void* (*libvlc_media_player_new_from_media)(void* media);
     void (*libvlc_media_player_release)(void* player);
     int (*libvlc_media_player_play)(void* player);
@@ -137,6 +151,7 @@ struct VlcEngine::Api {
     int64_t (*libvlc_media_player_get_time)(void* player);
     int64_t (*libvlc_media_player_get_length)(void* player);
     int (*libvlc_media_player_set_time)(void* player, int64_t time);
+    int (*libvlc_media_player_set_rate)(void* player, float rate);
     int (*libvlc_audio_set_volume)(void* player, int volume);
     int (*libvlc_audio_get_volume)(void* player);
     void* (*libvlc_audio_output_device_enum)(void* player);
@@ -149,6 +164,8 @@ struct VlcEngine::Api {
     int (*libvlc_audio_output_set)(void* player, const char* name);
     char* (*libvlc_audio_output_device_get)(void* player);
     void (*libvlc_free)(void* pointer);
+    VlcAudioSetFormatFn libvlc_audio_set_format = nullptr;
+    VlcAudioSetCallbacksFn libvlc_audio_set_callbacks = nullptr;
 };
 
 VlcEngine::VlcEngine() = default;
@@ -202,6 +219,7 @@ bool VlcEngine::init(std::string* error) {
     resolveSymbol(module, "libvlc_media_new_location", api->libvlc_media_new_location, ok, error);
     resolveSymbol(module, "libvlc_media_add_option", api->libvlc_media_add_option, ok, error);
     resolveSymbol(module, "libvlc_media_release", api->libvlc_media_release, ok, error);
+    resolveSymbol(module, "libvlc_media_duplicate", api->libvlc_media_duplicate, ok, error);
     resolveSymbol(module, "libvlc_media_player_new_from_media", api->libvlc_media_player_new_from_media, ok, error);
     resolveSymbol(module, "libvlc_media_player_release", api->libvlc_media_player_release, ok, error);
     resolveSymbol(module, "libvlc_media_player_play", api->libvlc_media_player_play, ok, error);
@@ -212,6 +230,7 @@ bool VlcEngine::init(std::string* error) {
     resolveSymbol(module, "libvlc_media_player_get_time", api->libvlc_media_player_get_time, ok, error);
     resolveSymbol(module, "libvlc_media_player_get_length", api->libvlc_media_player_get_length, ok, error);
     resolveSymbol(module, "libvlc_media_player_set_time", api->libvlc_media_player_set_time, ok, error);
+    resolveSymbol(module, "libvlc_media_player_set_rate", api->libvlc_media_player_set_rate, ok, error);
     resolveSymbol(module, "libvlc_audio_set_volume", api->libvlc_audio_set_volume, ok, error);
     resolveSymbol(module, "libvlc_audio_get_volume", api->libvlc_audio_get_volume, ok, error);
     resolveSymbol(module, "libvlc_audio_output_device_enum", api->libvlc_audio_output_device_enum,
@@ -227,6 +246,12 @@ bool VlcEngine::init(std::string* error) {
     resolveSymbol(module, "libvlc_audio_output_device_set", api->libvlc_audio_output_device_set, ok,
                   error);
     resolveSymbol(module, "libvlc_free", api->libvlc_free, ok, error);
+    api->libvlc_audio_set_format = reinterpret_cast<VlcAudioSetFormatFn>(
+        GetProcAddress((HMODULE)module, "libvlc_audio_set_format"));
+    api->libvlc_audio_set_callbacks = reinterpret_cast<VlcAudioSetCallbacksFn>(
+        GetProcAddress((HMODULE)module, "libvlc_audio_set_callbacks"));
+    pcmCallbacksAvailable_ = api->libvlc_audio_set_format != nullptr &&
+                             api->libvlc_audio_set_callbacks != nullptr;
     // 这两个在 VLC 3.0 都有，但个别精简构建可能没有：单独取，拿不到也不影响启动
     api->libvlc_audio_output_set =
         (int (*)(void*, const char*))GetProcAddress((HMODULE)module, "libvlc_audio_output_set");
@@ -252,6 +277,54 @@ bool VlcEngine::init(std::string* error) {
     return true;
 }
 
+struct VlcEngine::PcmCallbackCtx {
+    media::PcmSink* sink = nullptr;
+    int streamId = -1;
+};
+
+bool VlcEngine::attachPcmCallbacks(void* player, int* streamId) {
+    if (player == nullptr || pcmSink_ == nullptr || api_ == nullptr ||
+        !api_->libvlc_audio_set_format || !api_->libvlc_audio_set_callbacks) {
+        return false;
+    }
+    const int id = pcmSink_->addStream();
+    auto* ctx = new PcmCallbackCtx{pcmSink_, id};
+    pcmCbContexts_.push_back(ctx);
+    api_->libvlc_audio_set_format(player, "S16N", 48000, 2);
+    api_->libvlc_audio_set_callbacks(player, &VlcEngine::pcmPlayCb, &VlcEngine::pcmPauseCb,
+                                     &VlcEngine::pcmResumeCb, &VlcEngine::pcmFlushCb,
+                                     &VlcEngine::pcmDrainCb, ctx);
+    if (streamId != nullptr) *streamId = id;
+    return true;
+}
+
+void VlcEngine::pcmPlayCb(void* opaque, const void* samples, unsigned count, int64_t pts) {
+    auto* ctx = static_cast<PcmCallbackCtx*>(opaque);
+    if (ctx != nullptr && ctx->sink != nullptr && samples != nullptr && count > 0) {
+        ctx->sink->pushPcm(ctx->streamId, static_cast<const int16_t*>(samples), count);
+    }
+}
+
+void VlcEngine::pcmPauseCb(void* opaque, int64_t pts) {
+    auto* ctx = static_cast<PcmCallbackCtx*>(opaque);
+    if (ctx != nullptr && ctx->sink != nullptr) ctx->sink->setPaused(true);
+}
+
+void VlcEngine::pcmResumeCb(void* opaque, int64_t pts) {
+    auto* ctx = static_cast<PcmCallbackCtx*>(opaque);
+    if (ctx != nullptr && ctx->sink != nullptr) ctx->sink->setPaused(false);
+}
+
+void VlcEngine::pcmFlushCb(void* opaque, int64_t pts) {
+    auto* ctx = static_cast<PcmCallbackCtx*>(opaque);
+    if (ctx != nullptr && ctx->sink != nullptr) ctx->sink->flushStream(ctx->streamId);
+}
+
+void VlcEngine::pcmDrainCb(void* opaque) {
+    auto* ctx = static_cast<PcmCallbackCtx*>(opaque);
+    if (ctx != nullptr && ctx->sink != nullptr) ctx->sink->drainStream(ctx->streamId);
+}
+
 void VlcEngine::applyDeviceMediaOptions() {
     // VLC 3 的 aout 只在自己被创建时读设备；而 aout 建在 input 之下，
     // 会继承媒体项上的选项 —— 这是唯一能在"每次起播"都稳定生效的地方。
@@ -268,10 +341,31 @@ bool VlcEngine::beginPlayback(std::string* error) {
         appendError(error, "创建播放器失败");
         return false;
     }
-    applyOutputDevice();
+    primaryStreamId_ = -1;
+    if (pcmSink_ != nullptr) {
+        if (!attachPcmCallbacks(player_, &primaryStreamId_)) {
+            appendError(error, "无法启用 PCM 回调输出（libvlc 缺少所需导出）");
+            api_->libvlc_media_player_release(player_);
+            player_ = nullptr;
+            return false;
+        }
+        pcmSink_->setPaused(false);
+    } else {
+        applyOutputDevice();
+    }
     if (api_->libvlc_media_player_play(player_) != 0) {
+        if (pcmSink_ != nullptr && primaryStreamId_ >= 0) {
+            api_->libvlc_media_player_stop(player_);
+            api_->libvlc_media_player_release(player_);
+            player_ = nullptr;
+            pcmSink_->removeStream(primaryStreamId_);
+            primaryStreamId_ = -1;
+        }
         appendError(error, "启动播放失败");
         return false;
+    }
+    if (playbackRate_ != 1.0f && api_->libvlc_media_player_set_rate(player_, playbackRate_) != 0) {
+        AppLog::warn("VlcEngine", "新曲目应用倍速失败：" + std::to_string(playbackRate_) + "x");
     }
     // 新曲目：音频输出会重建，音量写出状态重置，pumpVolume 会重新下发一次
     pausedRequested_ = false;
@@ -279,32 +373,42 @@ bool VlcEngine::beginPlayback(std::string* error) {
     volumeApplied_ = false;
     lastVlcVolume_ = -1;
     volumeDirty_ = true;
+    lastPositionMs_ = 0;
+    lastLengthMs_ = 0;
+    positionCarryUntilTick_ = 0;
     appVolume_.resetRetryThrottle();
     pumpVolume();
     return true;
 }
 
-bool VlcEngine::createInstance(std::string* error) {
-    // 和 Java 版一致：不做视频、安静启动、只播音频
-    // 自检时可以用 BILIMUSIC_VLC_VERBOSE=1 打开 VLC 日志（排查暂停/恢复、aout 重建）
+void* VlcEngine::createLibvlcInstance(bool directSound, std::string* error) {
+    // 和 Java 版一致：不做视频、安静启动、只播音频。
+    // directSound 只用于无感变速的影子：VLC3 的 mmdevice 音量是进程会话语义、两个实例共享；
+    // directsound 的缓冲音量是每个 player 独立的，才能与主路做交叉淡变。
     std::vector<std::string> argStore;
     const bool verbose = std::getenv("BILIMUSIC_VLC_VERBOSE") != nullptr;
     argStore.push_back("--no-video");
     argStore.push_back(verbose ? "--verbose=2" : "--quiet");
     argStore.push_back("--intf=dummy");
-    argStore.push_back("--aout=mmdevice");
-    if (!outputDeviceId_.empty()) {
+    argStore.push_back(directSound ? "--aout=directsound" : "--aout=mmdevice");
+    argStore.push_back(preservePitch_ ? "--audio-time-stretch" : "--no-audio-time-stretch");
+    if (!directSound && !outputDeviceId_.empty()) {
         // 这一条必须落在实例级：aout 创建时直接读它，不依赖"起播前设设备"的时机
         argStore.push_back("--mmdevice-audio-device=" + outputDeviceId_);
     }
     std::vector<const char*> args;
     args.reserve(argStore.size());
     for (const std::string& item : argStore) args.push_back(item.c_str());
-    instance_ = api_->libvlc_new((int)args.size(), args.data());
-    if (instance_ == nullptr) {
-        if (error != nullptr) *error = "libvlc_new 失败（VLC 内核无法初始化）";
-        return false;
-    }
+    void* created = api_->libvlc_new((int)args.size(), args.data());
+    if (created == nullptr && error != nullptr) *error = "libvlc_new 失败（VLC 内核无法初始化）";
+    return created;
+}
+
+bool VlcEngine::createInstance(std::string* error) {
+    void* created = createLibvlcInstance(false, error);
+    if (created == nullptr) return false;
+    instance_ = created;
+    instanceIsDirectSound_ = false;
     return true;
 }
 
@@ -333,20 +437,31 @@ bool VlcEngine::switchAudioDevice(const std::string& id) {
 }
 
 void VlcEngine::releasePlayer() {
-    if (!api_) return;
-    if (player_) {
-        api_->libvlc_media_player_stop(player_);
-        api_->libvlc_media_player_release(player_);
-        player_ = nullptr;
+    if (rateTransitionActive_ || rateShadowPlayer_ != nullptr || shadowStreamId_ >= 0) {
+        cancelRateTransition();
     }
-    if (media_) {
-        api_->libvlc_media_release(media_);
-        media_ = nullptr;
+    if (api_) {
+        if (player_) {
+            api_->libvlc_media_player_stop(player_);
+            api_->libvlc_media_player_release(player_);
+            player_ = nullptr;
+        }
+        if (media_) {
+            api_->libvlc_media_release(media_);
+            media_ = nullptr;
+        }
+    }
+    if (pcmSink_ != nullptr && primaryStreamId_ >= 0) {
+        pcmSink_->removeStream(primaryStreamId_);
+        primaryStreamId_ = -1;
     }
 }
 
 void VlcEngine::shutdown() {
     releasePlayer();
+    for (PcmCallbackCtx* ctx : pcmCbContexts_) delete ctx;
+    pcmCbContexts_.clear();
+    pcmSink_ = nullptr;
     appVolume_.shutdown();
     if (api_ && instance_) api_->libvlc_release(instance_);
     instance_ = nullptr;
@@ -370,6 +485,16 @@ bool VlcEngine::playPath(const std::wstring& path, std::string* error) {
         return false;
     }
     releasePlayer();
+    if (instanceIsDirectSound_) {
+        if (instance_) api_->libvlc_release(instance_);
+        instance_ = nullptr;
+        std::string instanceError;
+        if (!createInstance(&instanceError)) {
+            appendError(error, instanceError);
+            return false;
+        }
+    }
+    sourceIsLocalFile_ = true;
     media_ = api_->libvlc_media_new_path(instance_, wideToUtf8(path).c_str());
     applyDeviceMediaOptions();
     if (!media_) {
@@ -386,6 +511,16 @@ bool VlcEngine::playUrl(const std::string& url, const std::string& referrer,
         return false;
     }
     releasePlayer();
+    if (instanceIsDirectSound_) {
+        if (instance_) api_->libvlc_release(instance_);
+        instance_ = nullptr;
+        std::string instanceError;
+        if (!createInstance(&instanceError)) {
+            appendError(error, instanceError);
+            return false;
+        }
+    }
+    sourceIsLocalFile_ = false;
     media_ = api_->libvlc_media_new_location(instance_, url.c_str());
     if (!media_) {
         appendError(error, "无法打开网络地址");
@@ -527,8 +662,13 @@ void VlcEngine::verifyOutputDevice() {
 
 void VlcEngine::pause() {
     if (!api_ || !player_) return;
+    if (rateTransitionActive_) {
+        cancelRateTransition();
+        api_->libvlc_media_player_set_rate(player_, playbackRate_);
+    }
     pausedRequested_ = true;
     pausedAt_ = std::chrono::steady_clock::now();
+    if (pcmSink_ != nullptr) pcmSink_->setPaused(true);
     api_->libvlc_media_player_set_pause(player_, 1);
 }
 
@@ -538,11 +678,13 @@ void VlcEngine::resume() {
     // 不会重建音频输出，实测比 set_pause(0) 的恢复静音比例略低。
     pausedRequested_ = false;
     pausedAt_ = {};
+    if (pcmSink_ != nullptr) pcmSink_->setPaused(false);
     api_->libvlc_media_player_play(player_);
 }
 
 void VlcEngine::resumeByPlay() {
     // libvlc_media_player_play 对已暂停的播放器等价于恢复播放，不重建 aout
+    if (pcmSink_ != nullptr) pcmSink_->setPaused(false);
     if (api_ && player_) api_->libvlc_media_player_play(player_);
 }
 
@@ -557,6 +699,7 @@ void VlcEngine::togglePause() {
 }
 
 void VlcEngine::stop() {
+    if (rateTransitionActive_) cancelRateTransition();
     if (api_ && player_) api_->libvlc_media_player_stop(player_);
 }
 
@@ -567,22 +710,311 @@ bool VlcEngine::isPlaying() const {
 bool VlcEngine::ended() const {
     if (!api_ || !player_ || api_->libvlc_media_player_get_state == nullptr) return false;
     // libvlc_state_t::libvlc_Ended == 6
-    return api_->libvlc_media_player_get_state(player_) == 6;
+    if (api_->libvlc_media_player_get_state(player_) != 6) return false;
+    if (pcmSink_ == nullptr) return true;
+    // 回调模式下 VLC 已结束（不会再有新样本），但混音器缓冲里可能还有最后一段音乐：
+    // 等两路输出都消费完再报告曲终，避免自动下一首提前掐掉尾巴。
+    if (primaryStreamId_ >= 0) pcmSink_->drainStream(primaryStreamId_);
+    return pcmSink_->allDrained();
 }
 
 int64_t VlcEngine::positionMs() const {
     if (!api_ || !player_) return 0;
-    return api_->libvlc_media_player_get_time(player_);
+    const int64_t value = api_->libvlc_media_player_get_time(player_);
+    if (value > 0) {
+        lastPositionMs_ = value;
+        return value;
+    }
+    if (rateTransitionActive_ || GetTickCount64() < positionCarryUntilTick_) return lastPositionMs_;
+    return value;
 }
 
 int64_t VlcEngine::lengthMs() const {
     if (!api_ || !player_) return 0;
-    return api_->libvlc_media_player_get_length(player_);
+    const int64_t value = api_->libvlc_media_player_get_length(player_);
+    if (value > 0) {
+        lastLengthMs_ = value;
+        return value;
+    }
+    if (rateTransitionActive_ || GetTickCount64() < positionCarryUntilTick_) return lastLengthMs_;
+    return value;
 }
 
 int VlcEngine::seekMs(int64_t ms) {
     if (!api_ || !player_) return -1;
+    if (rateTransitionActive_) {
+        cancelRateTransition();
+        api_->libvlc_media_player_set_rate(player_, playbackRate_);
+    }
     return api_->libvlc_media_player_set_time(player_, ms);
+}
+
+bool VlcEngine::setPlaybackRate(float rate) {
+    if (!(rate >= 0.5f && rate <= 3.0f)) rate = 1.0f;
+    if (rate == playbackRate_) return true;
+    if (rateTransitionActive_) {
+        cancelRateTransition();
+        if (api_ && player_) api_->libvlc_audio_set_volume(player_, 100);
+        lastVlcVolume_ = 100;
+    }
+    if (!api_ || !player_) {  // 还没有播放器：记下来，起播时生效
+        playbackRate_ = rate;
+        return true;
+    }
+    // 无感切换只在：WASAPI 音量启用、默认输出、本地/缓存曲目、正在播放时走影子交叉淡变。
+    // 其它路径（指定了输出设备、在线直链、暂停中、已暂停等）仍用 VLC set_rate 保证行为不变。
+    const bool canSmooth = api_->libvlc_media_player_is_playing(player_) != 0 && sourceIsLocalFile_ &&
+                           (pcmSink_ != nullptr || (sessionVolumeEnabled_ && outputDeviceId_.empty()));
+    if (canSmooth && startRateTransition(rate)) {
+        playbackRate_ = rate;
+        return true;
+    }
+    playbackRate_ = rate;
+    return api_->libvlc_media_player_set_rate(player_, rate) == 0;
+}
+
+bool VlcEngine::startRateTransition(float target) {
+    if (!api_ || !media_ || !player_ || api_->libvlc_media_duplicate == nullptr) return false;
+    std::string error;
+    void* shadowInstance = createLibvlcInstance(!instanceIsDirectSound_, &error);
+    if (shadowInstance == nullptr) {
+        AppLog::warn("VlcEngine", "无感变速：影子实例创建失败，回退直接变速：" + error);
+        return false;
+    }
+    void* shadowMedia = api_->libvlc_media_duplicate(media_);
+    if (shadowMedia == nullptr) {
+        api_->libvlc_release(shadowInstance);
+        AppLog::warn("VlcEngine", "无感变速：复制当前媒体失败，回退直接变速");
+        return false;
+    }
+    const int64_t startMs = api_->libvlc_media_player_get_time(player_);
+    char startOption[64];
+    std::snprintf(startOption, sizeof(startOption), ":start-time=%.3f",
+                  (double)(startMs > 0 ? startMs : 0) / 1000.0);
+    api_->libvlc_media_add_option(shadowMedia, startOption);
+    void* shadowPlayer = api_->libvlc_media_player_new_from_media(shadowMedia);
+    if (shadowPlayer == nullptr) {
+        api_->libvlc_media_release(shadowMedia);
+        api_->libvlc_release(shadowInstance);
+        AppLog::warn("VlcEngine", "无感变速：创建影子播放器失败，回退直接变速");
+        return false;
+    }
+    if (api_->libvlc_media_player_set_rate(shadowPlayer, target) != 0) {
+        api_->libvlc_media_player_release(shadowPlayer);
+        api_->libvlc_media_release(shadowMedia);
+        api_->libvlc_release(shadowInstance);
+        AppLog::warn("VlcEngine", "无感变速：影子设置倍速失败，回退直接变速");
+        return false;
+    }
+    shadowStreamId_ = -1;
+    if (pcmSink_ != nullptr && !attachPcmCallbacks(shadowPlayer, &shadowStreamId_)) {
+        api_->libvlc_media_player_release(shadowPlayer);
+        api_->libvlc_media_release(shadowMedia);
+        api_->libvlc_release(shadowInstance);
+        AppLog::warn("VlcEngine", "无感变速：影子启用 PCM 回调失败，回退直接变速");
+        return false;
+    }
+    if (pcmSink_ != nullptr) {
+        // 回调模式下，播放前设置的 VLC 音量在音频输出创建时可能被重置，而且淡变对影子流不可靠。
+        // 影子预热阶段先由混音器静音；淡变也完全交给混音器的流增益（VLC 自身音量保持 100）。
+        pcmSink_->setStreamGain(shadowStreamId_, 0.0f);
+    } else {
+        api_->libvlc_audio_set_volume(shadowPlayer, 0);  // 影子先静音预热；主路继续响
+    }
+    if (api_->libvlc_media_player_play(shadowPlayer) != 0) {
+        api_->libvlc_media_player_stop(shadowPlayer);
+        api_->libvlc_media_player_release(shadowPlayer);
+        if (pcmSink_ != nullptr && shadowStreamId_ >= 0) {
+            pcmSink_->removeStream(shadowStreamId_);
+            shadowStreamId_ = -1;
+        }
+        api_->libvlc_media_release(shadowMedia);
+        api_->libvlc_release(shadowInstance);
+        AppLog::warn("VlcEngine", "无感变速：影子起播失败，回退直接变速");
+        return false;
+    }
+    rateShadowPlayer_ = shadowPlayer;
+    rateShadowMedia_ = shadowMedia;
+    rateShadowInstance_ = shadowInstance;
+    rateTransitionTarget_ = target;
+    rateTransitionStartTick_ = GetTickCount64();
+    rateTransitionFading_ = false;
+    rateTransitionActive_ = true;
+    char label[24] = {};
+    std::snprintf(label, sizeof(label), "%g×", (double)target);
+    AppLog::info("VlcEngine", std::string("无感变速：影子已预热 ") + label + "（起点 " +
+                                  std::to_string((long long)(startMs > 0 ? startMs : 0)) + "ms）");
+    return true;
+}
+
+void VlcEngine::cancelRateTransition() {
+    if (!rateTransitionActive_ && rateShadowPlayer_ == nullptr && rateShadowMedia_ == nullptr &&
+        rateShadowInstance_ == nullptr && shadowStreamId_ < 0) return;
+    if (api_ != nullptr) {
+        if (rateShadowPlayer_ != nullptr) {
+            api_->libvlc_media_player_stop(rateShadowPlayer_);
+            api_->libvlc_media_player_release(rateShadowPlayer_);
+        }
+        if (rateShadowMedia_ != nullptr) api_->libvlc_media_release(rateShadowMedia_);
+        if (rateShadowInstance_ != nullptr) api_->libvlc_release(rateShadowInstance_);
+    }
+    if (pcmSink_ != nullptr && shadowStreamId_ >= 0) {
+        pcmSink_->removeStream(shadowStreamId_);
+        shadowStreamId_ = -1;
+    }
+    rateShadowPlayer_ = nullptr;
+    rateShadowMedia_ = nullptr;
+    rateShadowInstance_ = nullptr;
+    if (pcmSink_ != nullptr && primaryStreamId_ >= 0) {
+        // 淡变中途被取消（暂停/再次变速）：把主路增益恢复，避免停在半音量。
+        pcmSink_->setStreamGain(primaryStreamId_, 1.0f);
+    }
+    rateTransitionActive_ = false;
+    rateTransitionFading_ = false;
+    volumeDirty_ = true;
+    volumeApplied_ = false;
+    lastVlcVolume_ = -1;
+}
+
+void VlcEngine::advanceRateTransition() {
+    if (!rateTransitionActive_ || api_ == nullptr || rateShadowPlayer_ == nullptr) return;
+    const uint64_t now = GetTickCount64();
+    if (!rateTransitionFading_) {
+        const int state = api_->libvlc_media_player_get_state(rateShadowPlayer_);
+        if (state == 3) {  // libvlc Playing：影子已经预热好，开始交叉淡变
+            // 从这里起不用 AppVolume（会与 VLC 的 directsound 音量双写同一会话）；
+            // 用与 AppVolume 相同的 UI→幅度曲线换算 VLC 音量，保证切换前后响度一致。
+            bypassSessionVolume_ = (pcmSink_ == nullptr);
+            rateFadeTop_ = pcmSink_ != nullptr ? 100 : vlcVolumeForUi(volume_);
+            rateTransitionFading_ = true;
+            rateFadeStartTick_ = now;
+            if (pcmSink_ != nullptr) {
+                // 回调模式：VLC 音量统一归一到 100，80ms 交叉淡变只由混音器的流增益完成。
+                api_->libvlc_audio_set_volume(player_, 100);
+                api_->libvlc_audio_set_volume(rateShadowPlayer_, 100);
+                lastVlcVolume_ = 100;
+                pcmSink_->setStreamGain(primaryStreamId_, 1.0f);
+                if (shadowStreamId_ >= 0) pcmSink_->setStreamGain(shadowStreamId_, 0.0f);
+            } else {
+                api_->libvlc_audio_set_volume(player_, rateFadeTop_);
+                api_->libvlc_audio_set_volume(rateShadowPlayer_, 0);
+            }
+        } else if (state == 5 || state == 6 || state == 7 ||
+                   now - rateTransitionStartTick_ > 2000) {
+            AppLog::warn("VlcEngine", "无感变速：影子未就绪，回退直接变速");
+            cancelRateTransition();
+            api_->libvlc_media_player_set_rate(player_, rateTransitionTarget_);
+        }
+        return;
+    }
+    constexpr uint64_t kFadeMs = 80;
+    const uint64_t elapsed = now - rateFadeStartTick_;
+    const float x = elapsed >= kFadeMs ? 1.0f : (float)elapsed / (float)kFadeMs;
+    if (pcmSink_ != nullptr) {
+        pcmSink_->setStreamGain(primaryStreamId_, 1.0f - x);
+        if (shadowStreamId_ >= 0) pcmSink_->setStreamGain(shadowStreamId_, x);
+    } else {
+        api_->libvlc_audio_set_volume(player_, (int)std::lround(rateFadeTop_ * (1.0f - x)));
+        api_->libvlc_audio_set_volume(rateShadowPlayer_, (int)std::lround(rateFadeTop_ * x));
+    }
+    if (x < 1.0f) return;
+    if (pcmSink_ != nullptr) {
+        if (shadowStreamId_ >= 0) pcmSink_->setStreamGain(shadowStreamId_, 1.0f);
+        api_->libvlc_audio_set_volume(rateShadowPlayer_, 100);
+    } else {
+        // 淡变到终点时主路已被写到0；VLC mmdevice 的 volume_set 写的是进程共享 WASAPI 会话，
+        // 会把刚淡入的 directsound 影子一起压低（stop 旧路后旧会话清理还要几十ms）。
+        // 同帧先把旧路/影子音量恢复到顶，再停旧路；旧路没有机会再出声，共享会话不会停在0。
+        api_->libvlc_audio_set_volume(player_, rateFadeTop_);
+        api_->libvlc_audio_set_volume(rateShadowPlayer_, rateFadeTop_);
+    }
+    // 停掉旧 player，把影子转正为当前 player/media/instance。
+    api_->libvlc_media_player_stop(player_);
+    api_->libvlc_media_player_release(player_);
+    api_->libvlc_media_release(media_);
+    if (pcmSink_ != nullptr && primaryStreamId_ >= 0) {
+        pcmSink_->removeStream(primaryStreamId_);
+        primaryStreamId_ = -1;
+    }
+    void* oldInstance = instance_;
+    player_ = rateShadowPlayer_;
+    media_ = rateShadowMedia_;
+    instance_ = rateShadowInstance_;
+    rateShadowPlayer_ = nullptr;
+    rateShadowMedia_ = nullptr;
+    rateShadowInstance_ = nullptr;
+    primaryStreamId_ = shadowStreamId_;
+    shadowStreamId_ = -1;
+    instanceIsDirectSound_ = !instanceIsDirectSound_;
+    api_->libvlc_release(oldInstance);
+    rateTransitionActive_ = false;
+    rateTransitionFading_ = false;
+    positionCarryUntilTick_ = now + 1000;
+    volumeApplied_ = false;
+    volumeDirty_ = true;
+    lastVlcVolume_ = rateFadeTop_;
+    appVolume_.resetRetryThrottle();
+    char label[24] = {};
+    std::snprintf(label, sizeof(label), "%g×", (double)rateTransitionTarget_);
+    AppLog::info("VlcEngine", std::string("无感变速：已平滑切换到 ") + label);
+}
+
+bool VlcEngine::setPcmSink(media::PcmSink* sink) {
+    if (sink == pcmSink_) return true;
+    if (sink != nullptr && !pcmCallbacksAvailable_) {
+        AppLog::warn("VlcEngine", "当前 libvlc 缺少音频回调导出，无法启用 PCM 回调输出");
+        return false;
+    }
+    if (api_ == nullptr) {
+        pcmSink_ = sink;
+        return true;
+    }
+    releasePlayer();
+    if (instance_ != nullptr) {
+        api_->libvlc_release(instance_);
+        instance_ = nullptr;
+    }
+    pcmSink_ = sink;
+    bypassSessionVolume_ = false;
+    volumeApplied_ = false;
+    volumeDirty_ = true;
+    lastVlcVolume_ = -1;
+    pausedRequested_ = false;
+    pausedAt_ = {};
+    lastPositionMs_ = 0;
+    lastLengthMs_ = 0;
+    positionCarryUntilTick_ = 0;
+    appVolume_.resetBinding();
+    std::string error;
+    if (!createInstance(&error)) {
+        AppLog::warn("VlcEngine", "切换 PCM 回调模式后重建 VLC 实例失败：" + error);
+        pcmSink_ = nullptr;
+        std::string restoreError;
+        if (!createInstance(&restoreError)) {
+            AppLog::warn("VlcEngine", "恢复普通输出实例也失败：" + restoreError);
+        }
+        return false;
+    }
+    AppLog::info("VlcEngine", sink != nullptr ? "已切换为 PCM 回调输出（游戏内放歌）"
+                                              : "已恢复正常音频输出");
+    return true;
+}
+
+bool VlcEngine::setPreservePitch(bool preserve) {
+    if (preserve == preservePitch_) return true;
+    preservePitch_ = preserve;
+    if (!api_ || !instance_) return true;  // 还没 init：createInstance 会读取该值
+    // VLC 3 的 audio-time-stretch 在 aout 创建时继承实例参数，运行中改不了；
+    // 与切换输出设备一样，只能按新参数重建 libvlc 实例。
+    releasePlayer();
+    api_->libvlc_release(instance_);
+    instance_ = nullptr;
+    std::string error;
+    if (!createInstance(&error)) {
+        AppLog::warn("VlcEngine", "切换保调后重建 VLC 实例失败：" + error);
+        return false;
+    }
+    return true;
 }
 
 void VlcEngine::setVolume(int value) {
@@ -601,10 +1033,46 @@ bool VlcEngine::setVolumeDevice(const std::wstring& deviceId) {
 }
 
 void VlcEngine::pumpVolume() {
-    verifyOutputDevice();
+    if (rateTransitionActive_) {
+        advanceRateTransition();
+        return;
+    }
     if (!api_ || !player_) return;
+    if (pcmSink_ != nullptr) {
+        // 游戏内放歌：本机监听音量仍走 WASAPI 应用级音量（作用于混音器在监听设备上的渲染会话）；
+        // 虚拟麦克风里的音乐音量由混音器独立控制，所以这里把 VLC 自身音量钉在 100，
+        // 只有无感变速的 80ms 淡变期间才临时改动它（advanceRateTransition）。
+        if (sessionVolumeEnabled_) {
+            if (appVolume_.refresh() && appVolume_.available()) {
+                const bool forced = !volumeApplied_ || volumeDirty_;
+                if (appVolume_.setVolume(volume_, forced)) {
+                    if (forced) {
+                        if (!volumeApplied_) {
+                            AppLog::info("AppVolume", "游戏内放歌：监听输出音量 -> " +
+                                                          std::to_string(volume_) + "%");
+                        }
+                        volumeApplied_ = true;
+                        volumeDirty_ = false;
+                    }
+                    if (lastVlcVolume_ != 100) {
+                        api_->libvlc_audio_set_volume(player_, 100);
+                        lastVlcVolume_ = 100;
+                    }
+                    return;
+                }
+            }
+        }
+        // App 应用级音量不可用时保底用 VLC 音量（此时虚拟麦里的音乐也会随主音量变化）。
+        const int target = vlcVolumeForUi(volume_);
+        if (lastVlcVolume_ != target) {
+            api_->libvlc_audio_set_volume(player_, target);
+            lastVlcVolume_ = target;
+        }
+        return;
+    }
+    verifyOutputDevice();
 
-    if (sessionVolumeEnabled_) {
+    if (sessionVolumeEnabled_ && !bypassSessionVolume_) {
         // 只用 WASAPI 应用级音量；会话正在重建（换曲/恢复）时**不要**回退去写 VLC 音量，
         // 否则会在 100%（WASAPI）和 cbrt(80)≈43（VLC）之间来回跳，听感就是「一炸一炸」。
         if (!appVolume_.refresh() || !appVolume_.available()) return;
@@ -629,8 +1097,11 @@ void VlcEngine::pumpVolume() {
     }
 
     // 回退到 VLC 时用和 Java 版一致的立方根曲线：
-    //   VLC 的音量是立方响应，直接给百分比听感不对，反推 vlcVolume = 100 * cbrt(volume/100)
-    int vlcVolume = (int)std::lround(100.0 * std::cbrt((double)volume_ / 100.0));
+    //   VLC 的音量是立方响应，直接给百分比听感不对，反推 vlcVolume = 100 * cbrt(level)
+    // bypassSessionVolume_ 时用 AppVolume::uiToLevel 的同一幅度曲线，保证和原来 WASAPI 音量等响。
+    const double level = bypassSessionVolume_ ? (double)media::AppVolume::uiToLevel(volume_)
+                                               : (double)volume_ / 100.0;
+    int vlcVolume = (int)std::lround(100.0 * std::cbrt(level));
     vlcVolume = vlcVolume < 0 ? 0 : (vlcVolume > 100 ? 100 : vlcVolume);
     const int actual = (api_->libvlc_audio_get_volume != nullptr)
                            ? api_->libvlc_audio_get_volume(player_)

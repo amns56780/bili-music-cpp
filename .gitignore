@@ -16,3 +16,6 @@ build/package/
 
 # 本机交接文档（含机器绝对路径，只保留在本地）
 docs/HANDOVER.md
+
+# 本地生成的测试程序
+tests/*.exe

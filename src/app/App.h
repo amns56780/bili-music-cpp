@@ -9,8 +9,11 @@
 #include <string>
 #include <vector>
 
+#include <imgui.h>
+
 #include "bili/BiliService.h"
 #include "data/LibraryStore.h"
+#include "media/GameVoice.h"
 #include "media/VlcEngine.h"
 #include "util/QrCode.h"
 
@@ -61,10 +64,12 @@ private:
             ImportDone,
             DownloadDone,
             LocalScanDone,
+            LocalDurations,
             Prefetched,
             CacheReady,
             Covers,
-            AddSong
+            AddSong,
+            LinkResolve
         };
         Kind kind = Kind::Login;
         bool ok = false;
@@ -100,12 +105,17 @@ private:
         std::string desiredTitle;
         std::string filePath;
         std::vector<std::string> localPaths;
+        std::vector<long long> localDurations;  // 与 localPaths 平行：扫描时解析出的音频时长
         bool forceNew = false;  // 分享链接导入：每次都新建歌单，不复用同来源
         // 补全封面：songId -> coverUrl
         std::vector<std::pair<long long, std::string>> covers;
+        // 本地时长回填：songId -> durationMs
+        std::vector<std::pair<long long, long long>> durations;
         // 添加单曲到歌单（Kind::AddSong）：songId 复用为 playlistId
         std::string coverUrl;
         long long durationMs = 0;
+        // 剪贴板短链解析（Kind::LinkResolve）：token 用于丢弃过期的解析结果
+        int token = 0;
     };
 
     // 重名对话框后续动作
@@ -139,6 +149,8 @@ private:
     void setPlayMode(int mode);
     // 输出设备切换 / 卡死恢复：重载当前媒体并回到原位置（VLC 3 只在媒体启动时读输出设备）
     bool reloadCurrentMediaAt(double positionMs, bool resumeIfPlaying);
+    void applyPlaybackRate(float rate);
+    void applyPreservePitch(bool preserve);
     void setStatus(const std::string& text, bool isError = false);
     const StoredPlaylist* currentPlaylist() const;
     // 完整歌单。搜索只过滤界面，不改播放/下一首/随机/预取队列。
@@ -152,6 +164,9 @@ private:
                             const std::string& title, const std::string& artist);
     void startLoginCheck();
     void startPastePlay(const std::string& text);
+    // 打开“播放链接/添加单曲”弹窗时读取剪贴板，识别 BV 号或 b23.tv 短链并预填
+    void autoFillLinkFromClipboard();
+    void resolveShortLink(const std::string& shortUrl, int token);
     // 粘贴 BV / 链接 → 添加到当前歌单（不播放）
     void startAddSongToPlaylist(const std::string& text);
     void postAsync(AsyncEvent event);
@@ -162,6 +177,9 @@ private:
     // 自动切歌防重复：当前曲目已处理过结尾就不再触发
     long long autoNextHandledSongId_ = -1;
     void applyQualitySelection(int qualityId);
+    // 本地音质胶囊：播放本地文件/整首缓存时记录自动识别的编码、码率、采样率等
+    void setLocalAudioBadge(const std::wstring& path, bool cached, long long knownDurationMs);
+    void clearLocalAudioBadge();
 
     // M3：歌单管理 / 导入
     void openCreatePlaylistDialog();
@@ -183,10 +201,26 @@ private:
     void checkSleepTimer();
     void refreshOutputDevices();
     void applyOutputDevice(const std::string& id);
+    // 游戏内放歌（虚拟麦克风 BILIMUSIC）
+    void openGameVoiceDialog();
+    void refreshGameVoiceState(bool forceProbe);
+    void setGameVoiceEnabled(bool enable);
+    void reconfigureGameVoice();
+    void launchVirtualCableInstaller();
+    void openVbCableWebsite();
+    void renameVirtualMicToBilimusic();
     void openImmersive();
     void closeImmersive();
     void toggleImmersiveFullscreen();
-    void pickImmersiveImage();
+    void pickBackgroundImage();
+    void setBackgroundMode(const std::string& mode);
+    void openWePicker();
+    void drawWePicker();
+    void openBackgroundPanel();
+    void drawBackgroundPanel();
+    // 背景层（封面取色氛围 / 桌面壁纸 / 本地图片）：主界面与正在播放页共用
+    void drawBackgroundLayer(ImDrawList* draw, float x, float y, float width, float height, float alpha,
+                             bool nowPlaying);
     void drawImmersive();
     void startDownloadCurrent();          // 弹「确认下载」对话框
     void beginDownload(long long songId); // 确认后真正下载
@@ -206,6 +240,8 @@ private:
     void handleCacheReady(const AsyncEvent& event);
     void clearPlaybackCache();
     void scanLocalMusic();
+    // 启动后后台解析本地音频时长，回填旧库里 durationMs=0 的本地歌曲
+    void backfillLocalDurations();
     void finishDownload(const AsyncEvent& event);
     void finishLocalScan(const AsyncEvent& event);
 
@@ -217,6 +253,7 @@ private:
 
     GLFWwindow* window_ = nullptr;
     LibraryStore store_;
+    media::GameVoiceEngine gameVoice_;
     VlcEngine engine_;
     bili::BiliService bili_;
 
@@ -226,6 +263,8 @@ private:
     std::string playingArtist_;
     int volume_ = 80;
     int mode_ = 1;  // 0=顺序 1=列表循环 2=单曲循环 3=随机
+    float playbackRate_ = 1.0f;  // 0.5–3×，设置持久化在 audio.playback_rate
+    bool preservePitch_ = true;  // true=只变速不变调；audio.preserve_pitch
     bool importMenuOpen_ = false;
 
     std::string status_ = "就绪";
@@ -284,6 +323,15 @@ private:
     bool linkDialogRequested_ = false;
     bool loginDialogRequested_ = false;
     char linkInput_[512] = {};
+    // 剪贴板自动填充的提示 / 当前自动填入的文本（用户手动编辑后不再覆盖）
+    std::string linkDialogHint_;
+    bool linkDialogHintError_ = false;
+    std::string linkAutoText_;
+    int linkResolveSeq_ = 0;
+    // 本地音质胶囊（本地扫描曲目或整首缓存本地播放）
+    bool localAudioActive_ = false;
+    std::string localAudioLabel_;
+    std::string localAudioTooltip_;
     char cookieInput_[8192] = {};
 
     // 扫码登录状态
@@ -354,6 +402,18 @@ private:
     bool outputDeviceDialogRequested_ = false;
     std::vector<std::pair<std::string, std::string>> outputDevices_;  // id, 名称
     std::string selectedOutputDeviceId_;
+    // 游戏内放歌（虚拟麦克风 BILIMUSIC）状态；默认不自动开启，避免启动就采集主麦
+    bool gameVoiceDialogRequested_ = false;
+    bool gameVoiceEnabled_ = false;
+    bool gameVoiceMixMic_ = false;
+    int gameVoiceMusicVolume_ = 80;
+    int gameVoiceMicVolume_ = 100;
+    std::string gameVoiceMicDevice_;
+    std::string gameVoiceError_;
+    std::string gameVoiceNotice_;
+    std::vector<media::AudioCaptureDevice> gameVoiceMics_;
+    media::VirtualCableStatus gameVoiceCable_;
+    uint64_t gameVoiceProbeTick_ = 0;
     // 沉浸模式（对齐 Java Immersive.kt：点击播放条封面自下而上滑入，背景默认桌面壁纸模糊）
     // 乐观 UI：暂停/播放后短暂不信任引擎状态；seek 后先用目标位置显示，引擎追上再切回
     uint64_t playbackOverrideUntil_ = 0;
@@ -410,15 +470,30 @@ private:
     bool immersiveClosing_ = false;
     float immersiveAnim_ = 0.0f;
     bool immersiveFullscreen_ = false;
-    int immersiveBgMode_ = 0;  // 0=桌面壁纸 1=自定义图片 2=纯色
-    std::string immersiveBgPath_;
+    float immersiveUiAlpha_ = 1.0f;            // 5 秒无操作后渐隐前景 UI（背景保留）
+    uint64_t immersiveLastActivityTick_ = 0;   // 最近一次操作时刻（鼠标/键盘/滚轮/控件激活）
+    float immersiveCenterAnim_ = 0.0f;        // 空闲居中动画：0=左侧原位，1=窗口中央
+    bool immersiveCenterDocked_ = false;      // 已进入/保留居中布局（悬停或操作居中播放器时保持）
+    float immersiveCenterDockTimer_ = 0.0f;   // 唤醒后指针离开居中播放器区域的累计时间
+    bool immersiveKeepRight_ = false;         // 空闲时保留右侧舞台卡片（ui.immersive_keep_right）
+    bool immersiveNoCenter_ = false;          // 空闲时播放器不居中、留在左侧原位（ui.immersive_no_center）
+    bool immersiveSettingsRequested_ = false; // 请求打开顶部齿轮的沉浸设置弹层
+    bool immersiveSettingsPopupVisible_ = false; // 仅用于状态日志/调试：弹层当前是否可见
+    // 新背景设置：silk / mist / aurora / wallpaper / image / we（Wallpaper Engine 本机壁纸库）
+    std::string backgroundMode_ = "silk";
+    std::string backgroundImagePath_;
+    std::string weWallpaperPath_;   // 选中的 Wallpaper Engine 工程目录（ui.we_wallpaper）
+    bool wePickerRequested_ = false;
+    bool wePickerOpen_ = false;
+    bool weScanRequested_ = false;
+    int weFilter_ = 0;              // 0 全部 / 1 可立即使用 / 2 视频 / 3 场景 / 4 网页 / 5 预设
+    char weSearch_[128] = {};
+    std::string wePickerHint_;
+    bool backgroundPanelRequested_ = false;
+    bool backgroundPanelOpen_ = false;
+    int immersiveTab_ = 0;  // 正在播放页标签：0=正在播放 1=待播清单 2=歌曲信息
     bool immersiveShowWave_ = true;
-    bool immersiveVolumeOpen_ = false;
-    float immersiveVolumeAnim_ = 0.0f;       // 音量条悬停展开动画（0..1）
-    uint64_t immersiveVolumeLeaveTick_ = 0;  // 鼠标离开音量区的时刻（延迟收起）
-    bool immersiveBgMenuOpen_ = false;
     bool immersiveDeviceDialogRequested_ = false;  // 沉浸模式下的「输出设备」弹窗
-    uint64_t immersiveEnteredTick_ = 0;
     std::string immersiveModeTip_;
     uint64_t immersiveModeTipUntil_ = 0;
     int savedWindowX_ = 0;

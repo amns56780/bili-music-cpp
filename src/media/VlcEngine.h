@@ -6,6 +6,10 @@
 
 #include "media/AppVolume.h"
 
+namespace media {
+class PcmSink;
+}
+
 // libVLC 播放内核封装。
 //
 // 设计取舍：不链接 vlc 的 .lib，而是运行时 LoadLibrary + GetProcAddress。
@@ -59,6 +63,11 @@ public:
         return !outputDeviceId_.empty() && confirmedDeviceId_ == outputDeviceId_;
     }
 
+    // 游戏内放歌：进入 PCM 回调输出模式，把解码后的 S16/48k/立体声交给混音器；
+    // nullptr = 恢复正常输出。切换后当前 player 会被释放，调用方需要重新起播当前曲目。
+    bool setPcmSink(media::PcmSink* sink);
+    bool pcmMode() const { return pcmSink_ != nullptr; }
+
     void togglePause();
     void resumeByPlay();  // 用 libvlc_media_player_play 恢复（自检对比用）
     void pause();
@@ -72,6 +81,14 @@ public:
     int64_t lengthMs() const;
     int seekMs(int64_t ms);  // 0 成功，<0 表示当前媒体不可 seek（例如流还没拿到可 seek 的信息）
 
+    // 倍速（VLC rate）：设置后立即作用到当前播放器；新起播/重建实例会沿用。
+    bool setPlaybackRate(float rate);
+    float playbackRate() const { return playbackRate_; }
+    // 是否保持音调（VLC audio-time-stretch，默认 true = 只变速不变调）。
+    // 该选项在 libvlc 实例创建时读取，切换会重建实例并释放当前 player，调用方需重载当前曲。
+    bool setPreservePitch(bool preserve);
+    bool preservePitch() const { return preservePitch_; }
+
     // 音量：优先走 WASAPI 应用级音量（绕开 VLC，立即生效）；不可用时回退 libvlc。
     // App 每帧调用 pumpVolume()，保证 VLC 自己重置会话音量时也能被纠正回来。
     int volume() const { return volume_; }
@@ -82,9 +99,20 @@ public:
 
 private:
     void releasePlayer();
+    void cancelRateTransition();
+    bool startRateTransition(float target);
+    void advanceRateTransition();
+    void* createLibvlcInstance(bool directSound, std::string* error);
     bool createInstance(std::string* error);
     void applyDeviceMediaOptions();  // 把设备写进 media 选项（aout 会继承）
     bool beginPlayback(std::string* error);
+    bool attachPcmCallbacks(void* player, int* streamId);
+    struct PcmCallbackCtx;
+    static void pcmPlayCb(void* opaque, const void* samples, unsigned count, int64_t pts);
+    static void pcmPauseCb(void* opaque, int64_t pts);
+    static void pcmResumeCb(void* opaque, int64_t pts);
+    static void pcmFlushCb(void* opaque, int64_t pts);
+    static void pcmDrainCb(void* opaque);
 
     void* library_ = nullptr;                 // HMODULE
     void* instance_ = nullptr;                // libvlc_instance_t*
@@ -99,8 +127,33 @@ private:
     // 恢复前先 seek 到当前位置强制刷新 demux/音频输出。
     bool pausedRequested_ = false;
     std::chrono::steady_clock::time_point pausedAt_{};
+    media::PcmSink* pcmSink_ = nullptr;
+    bool pcmCallbacksAvailable_ = false;
+    int primaryStreamId_ = -1;
+    int shadowStreamId_ = -1;
+    std::vector<PcmCallbackCtx*> pcmCbContexts_;
     std::string outputDeviceId_;
     int networkCacheMs_ = 5000;
+    float playbackRate_ = 1.0f;
+    bool preservePitch_ = true;
+    bool sourceIsLocalFile_ = false;
+    // 无感变速：旧速播放器继续响，后台用另一个 libvlc 实例（directsound/mmdevice 交替，
+    // 音量互相独立）从当前位置以新倍速预热，再做 80ms 交叉淡变。仅默认输出+本地曲目启用。
+    bool instanceIsDirectSound_ = false;
+    bool rateTransitionActive_ = false;
+    bool rateTransitionFading_ = false;
+    bool bypassSessionVolume_ = false;  // 走影子变速后改用等效的 VLC 音量，避免和 AppVolume 双写同一会话
+    int rateFadeTop_ = 100;             // 淡变起点（VLC 音量 percent，等效于 AppVolume 当前响度）
+    uint64_t rateTransitionStartTick_ = 0;
+    uint64_t rateFadeStartTick_ = 0;
+    float rateTransitionTarget_ = 1.0f;
+    // 刚切到影子时 VLC get_time/get_length 有 ~300ms 返回 0；App 进度/hasMedia 不闪回 0。
+    mutable int64_t lastPositionMs_ = 0;
+    mutable int64_t lastLengthMs_ = 0;
+    uint64_t positionCarryUntilTick_ = 0;
+    void* rateShadowPlayer_ = nullptr;
+    void* rateShadowMedia_ = nullptr;
+    void* rateShadowInstance_ = nullptr;
 
     media::AppVolume appVolume_;
     bool sessionVolumeEnabled_ = false;

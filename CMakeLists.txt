@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(bilimusic_cpp VERSION 1.2.2 LANGUAGES C CXX)
+project(bilimusic_cpp VERSION 1.3.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -50,11 +50,14 @@ set(APP_SOURCES
     src/media/VlcEngine.cpp
     src/media/AppVolume.cpp
     src/media/AudioSpectrum.cpp
+    src/media/AudioFileInfo.cpp
+    src/media/GameVoice.cpp
     src/data/LibraryStore.cpp
     src/util/AppLog.cpp
     src/util/Md5.cpp
     src/util/QrCode.cpp
     src/util/ShareLink.cpp
+    src/util/ClipboardLink.cpp
     third_party/miniz/miniz.c
     third_party/miniz/miniz_tdef.c
     third_party/miniz/miniz_tinfl.c
@@ -64,6 +67,9 @@ set(APP_SOURCES
     src/ui/Theme.cpp
     src/ui/Components.cpp
     src/ui/ImageCache.cpp
+    src/ui/MenuBlur.cpp
+    src/ui/WeWallpaper.cpp
+    src/ui/WebSceneWallpaper.cpp
     src/ui/EmojiAtlas.cpp
     src/platform/SystemTray.cpp
     src/ui/TitleBar.cpp
@@ -80,7 +86,7 @@ else()
 endif()
 
 target_include_directories(bilimusic PRIVATE src third_party third_party/qrcodegen third_party/stb
-                                  third_party/miniz)
+                                  third_party/miniz third_party/webview2/include)
 target_compile_definitions(bilimusic PRIVATE MINIZ_NO_ARCHIVE_APIS)
 target_link_libraries(bilimusic PRIVATE imgui)
 
@@ -94,7 +100,7 @@ if (WIN32)
     # comdlg32 = 打开文件对话框；shell32 / ole32 留给后续托盘与拖放
     # d2d1/dwrite/windowscodecs：彩色 emoji（Segoe UI Emoji）光栅化
     target_link_libraries(bilimusic PRIVATE comdlg32 shell32 ole32 uuid user32 gdi32 winhttp
-        advapi32 bcrypt d2d1 dwrite windowscodecs)
+        advapi32 bcrypt d2d1 dwrite windowscodecs ws2_32)
 endif()
 
 # Windows exe 图标资源（与 Java 版同款 bilimusic.ico）
@@ -112,3 +118,20 @@ add_custom_command(TARGET bilimusic POST_BUILD
             "${CMAKE_CURRENT_SOURCE_DIR}/third_party/icons/MaterialIcons-Regular.ttf"
             "$<TARGET_FILE_DIR:bilimusic>/assets/MaterialIcons-Regular.ttf"
     COMMENT "Copying icon font next to the executable")
+
+# 第二阶段原型：WebView2 加载器 + WebWallGL 页面资源（MIT，许可证随资源复制）
+add_custom_command(TARGET bilimusic POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:bilimusic>/assets/webwallgl"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_CURRENT_SOURCE_DIR}/third_party/webwallgl/webwallgl.global.min.js"
+            "$<TARGET_FILE_DIR:bilimusic>/assets/webwallgl/webwallgl.global.min.js"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_CURRENT_SOURCE_DIR}/third_party/webwallgl/index.html"
+            "$<TARGET_FILE_DIR:bilimusic>/assets/webwallgl/index.html"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_CURRENT_SOURCE_DIR}/third_party/webwallgl/LICENSE"
+            "$<TARGET_FILE_DIR:bilimusic>/assets/webwallgl/LICENSE"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_CURRENT_SOURCE_DIR}/third_party/webview2/x64/WebView2Loader.dll"
+            "$<TARGET_FILE_DIR:bilimusic>/WebView2Loader.dll"
+    COMMENT "Copying WebWallGL assets and WebView2Loader next to the executable")
