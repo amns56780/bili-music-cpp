@@ -1,4 +1,4 @@
-# bilimusic · C++ 桌面版 v1.3.0
+# bilimusic · C++ 桌面版 v1.3.1
 
 > 这是 [bilimusic](https://github.com/amns56780/bili-music) 桌面端的 **C++ 重写版**，目前是本机日常使用的版本。
 > 原来的 Kotlin / Compose 版本继续维护、不受影响；这里是并行的原生实现，两者共用同一份用户数据。
@@ -11,7 +11,7 @@
 
 ## 当前状态
 
-**M1–M5 全部完成，版本 v1.3.0，可日常使用。**
+**M1–M5 全部完成，版本 v1.3.1，可日常使用。**
 
 > 接手这个项目请先读 **[docs/HANDOVER-AI.md](docs/HANDOVER-AI.md)** —— 环境 / 发版流程 / 架构地图 / 六个已修 bug 的根因 / 红线清单 / 调试手册全在里面。
 > 项目根目录已迁到 **F:/BiliMusic**（2026-11-08），搬家与清理记录见 [../MIGRATION-2026-11-08.md](../MIGRATION-2026-11-08.md)。
@@ -68,13 +68,23 @@
 ### 分发
 
 - 内置 VLC（`libvlc` + `libvlccore` + 369 个 plugins，约 135MB）；安装包附带官方 VB-CABLE 驱动包（游戏内放歌可选安装）
-- 免安装 zip（65.3MB）+ NSIS 安装向导（34.3MB，Modern UI 2 简体中文，按用户安装免 UAC，可选桌面快捷方式，注册卸载项）
-- exe 约 **6.58MB**（v1.3.0，安装载荷 406 个文件）；历史启动/内存实测见 docs/HANDOVER-AI.md
+- 免安装 zip（65.8MB）+ NSIS 安装向导（34.7MB，Modern UI 2 简体中文，按用户安装免 UAC，可选桌面快捷方式，注册卸载项）；随包包含 `WebView2Loader.dll` 与 `assets/webwallgl/*`（场景/网页壁纸）
+- exe 约 **6.67MB**（v1.3.1，安装载荷 410 个文件）；历史启动/内存实测见 docs/HANDOVER-AI.md
 
 ## 版本号规则
 
 `major.minor.patch`，**逢十进一**：patch 走到 9 之后进位到 minor（`1.1.9 → 1.2.0`），minor 到 9 之后进位到 major。
 单一来源是 `CMakeLists.txt` 里的 `project(bilimusic_cpp VERSION x.y.z)`，安装包、exe 资源、关于页都从它取值。
+
+## v1.3.1 新增（场景/网页壁纸 / 性能优化 / 无缝切换 / 标题滚动）
+
+- **场景 / 网页壁纸**：WebView2 + WebWallGL 渲染本机 Wallpaper Engine 的 Scene / Web 壁纸，随包分发 `WebView2Loader.dll` 与 `assets/webwallgl/*`；窗口态按实际像素、全屏按主显示器原生分辨率（最高 3840×2160，JPEG q82，约 30fps）离屏抓帧，宿主固定在屏幕外；隐藏/最小化暂停、失焦降帧。视频壁纸解码按 cover 需求以 128 步进上调（上限 3840×2160，250ms 防抖）。
+- **性能优化**：VLC 后台初始化 + 启动画面、壁纸库预览后台 152×84 缩略图、场景 JPEG 异步解码移出 UI 线程、主循环前台 60fps / 失焦 30fps、壁纸失焦降帧；4K 场景同条件实测整进程树 CPU 约 2.56 → 1.31 核（−49%），私有内存约 1956 → 1113 MB。
+- **无缝壁纸**：保留上一帧、新首帧约 280ms 淡入；启动使用 `.bilimusic\cache\wallpaper-last.bin` 上次画面缓存或预览图占位。
+- **WE 壁纸性能档位**：省电 / 均衡（默认）/ 高清三档（`ui.we_performance`），设置与背景面板可选；场景抓帧与帧率、WebGL 画质、视频解码目标按档位调整。
+- **沉浸式标题**：封面在左侧或居中布局都以封面中心为轴居中；长标题单向向左循环滚动（`ui.title_marquee` 默认开，主设置与沉浸设置可关）。
+- **修复**：关闭 GLFW 全屏失焦自动最小化（`GLFW_AUTO_ICONIFY=false`）。
+- 版本号 `1.3.0 → 1.3.1`；Android 未改。
 
 ## v1.3.0 新增（Aurora Glass 界面 / 沉浸式完善 / 本机 WE 视频壁纸）
 

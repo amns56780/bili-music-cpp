@@ -7,6 +7,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <imgui.h>
@@ -218,6 +219,9 @@ private:
     void drawWePicker();
     void openBackgroundPanel();
     void drawBackgroundPanel();
+    void setWePerformance(const std::string& profile);
+    void drawWePerformanceSelector();
+    void drawTitleMarqueeOption();
     // 背景层（封面取色氛围 / 桌面壁纸 / 本地图片）：主界面与正在播放页共用
     void drawBackgroundLayer(ImDrawList* draw, float x, float y, float width, float height, float alpha,
                              bool nowPlaying);
@@ -256,6 +260,11 @@ private:
     media::GameVoiceEngine gameVoice_;
     VlcEngine engine_;
     bili::BiliService bili_;
+    std::thread engineInitThread_;               // 后台加载 libVLC；冷启动可能耗时数秒
+    std::atomic<bool> engineInitDone_{false};
+    std::atomic<bool> engineInitOk_{false};
+    bool engineInitApplied_ = false;
+    std::string engineInitError_;
 
     long long selectedPlaylistId_ = -1;
     long long playingSongId_ = -1;
@@ -483,6 +492,12 @@ private:
     std::string backgroundMode_ = "silk";
     std::string backgroundImagePath_;
     std::string weWallpaperPath_;   // 选中的 Wallpaper Engine 工程目录（ui.we_wallpaper）
+    std::string wePerformance_ = "balanced";  // WE 性能/画质档：saver / balanced / high（ui.we_performance）
+    // 正在播放页长标题滚动显示（ui.title_marquee，默认开）；状态用于按标题/视口重置滚动相位。
+    bool titleMarqueeEnabled_ = true;
+    std::string titleMarqueeTitle_;
+    uint64_t titleMarqueeStartTick_ = 0;
+    bool titleMarqueeWasScrolling_ = false;
     bool wePickerRequested_ = false;
     bool wePickerOpen_ = false;
     bool weScanRequested_ = false;

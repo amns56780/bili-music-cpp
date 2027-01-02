@@ -381,20 +381,36 @@ void App::init(GLFWwindow* window) {
         engine_.setPreservePitch(preservePitch_);
     }
 
-    std::string engineError;
-    if (!engine_.init(&engineError)) {
-        setStatus("VLC 内核加载失败：" + engineError, true);
-    }
+    // 音频内核加载（libVLC/插件/WASAPI 探测）在冷启动时可能耗时数秒：放到后台线程，
+    // UI 线程立即进入事件循环并显示加载画面，避免窗口超过 5 秒不取消息被 Windows 标记“未响应”。
     selectedOutputDeviceId_ = bili_.getSetting("audio.outputDevice");
     media::AudioSpectrum::setDevice(utf8ToWide(selectedOutputDeviceId_));  // 频谱跟随输出设备
-    engine_.setVolumeDevice(utf8ToWide(selectedOutputDeviceId_));          // 音量会话绑定到该设备
-    if (!selectedOutputDeviceId_.empty()) {
-        // 关键：实例必须「带着 --mmdevice-audio-device 创建」，aout 建出来才会用指定设备。
-        // 建成之后再 setAudioOutputDevice 是无效的（VLC 3 只在 aout 创建时读设备）。
-        if (!engine_.switchAudioDevice(selectedOutputDeviceId_)) {
-            AppLog::warn("App", "启动时按已保存设备重建 VLC 实例失败");
+    {
+        const std::string savedVolume = bili_.getSetting("desktop.volume");
+        if (!savedVolume.empty()) {
+            try { volume_ = std::max(0, std::min(100, std::stoi(savedVolume))); } catch (const std::exception&) {}
         }
     }
+    {
+        const std::string cacheSetting = bili_.getSetting("audio.network_cache");
+        if (!cacheSetting.empty()) {
+            try { networkCacheSeconds_ = std::max(1, std::min(60, std::stoi(cacheSetting))); } catch (const std::exception&) {}
+        }
+    }
+    engine_.setNetworkCacheMs(networkCacheSeconds_ * 1000);
+    engine_.setAudioOutputDevice(selectedOutputDeviceId_);
+    engine_.setVolume(volume_);
+    engineInitError_.clear();
+    engineInitOk_.store(false);
+    engineInitDone_.store(false);
+    engineInitApplied_ = false;
+    engineInitThread_ = std::thread([this]() {
+        std::string error;
+        const bool ok = engine_.init(&error);
+        engineInitError_ = error;
+        engineInitOk_.store(ok, std::memory_order_relaxed);
+        engineInitDone_.store(true, std::memory_order_release);
+    });
 
     // 旧版本 httpGet 有 8 MiB 上限，超过这个体积的整首缓存只存了前一半（播一半就切歌）。
     // 升级后一次性清掉这些可疑缓存，让它们按新上限重新缓存。
@@ -421,17 +437,6 @@ void App::init(GLFWwindow* window) {
         }
     }
 
-    // 播放缓存范围（秒）：没有配置时默认 5 秒（seek 更快；旧版本是写死 20 秒）
-    {
-        const std::string cacheSetting = bili_.getSetting("audio.network_cache");
-        if (!cacheSetting.empty()) {
-            try {
-                networkCacheSeconds_ = std::max(1, std::min(60, std::stoi(cacheSetting)));
-            } catch (const std::exception&) {
-            }
-        }
-        engine_.setNetworkCacheMs(networkCacheSeconds_ * 1000);
-    }
     sidebarCollapsed_ = bili_.getSetting("ui.sidebar_collapsed") == "1";
     sidebarAnimWidth_ = sidebarCollapsed_ ? 0.0f : (float)Ui::Dimens::SidebarWidth;
     sidebarActionsExpanded_ = bili_.getSetting("ui.sidebar_actions_expanded") != "0";
@@ -446,11 +451,18 @@ void App::init(GLFWwindow* window) {
         backgroundMode_ = "silk";
     }
     if (backgroundMode_ == "we" && weWallpaperPath_.empty()) backgroundMode_ = "silk";
-    // 第二阶段原型（仅环境变量开启，不影响正式场景/网页壁纸行为）：
-    // BILIMUSIC_WE_SCENE_PROTO=<Scene 工程目录> 时启动 WebView2 + WebWallGL 抓帧背景。
-    {
-        const char* protoDir = std::getenv("BILIMUSIC_WE_SCENE_PROTO");
-        if (protoDir != nullptr && *protoDir != '\0') Ui::WebSceneProtoStart(protoDir);
+    // WE 壁纸性能档：默认均衡（保持 v59 的清晰度/占用），可选省电/高清。
+    wePerformance_ = bili_.getSetting("ui.we_performance");
+    if (wePerformance_ != "saver" && wePerformance_ != "high") wePerformance_ = "balanced";
+    titleMarqueeEnabled_ = bili_.getSetting("ui.title_marquee") != "0";
+    Ui::WeWallpaperSetPerformance(wePerformance_);
+    Ui::WebWallpaperSetPerformance(wePerformance_);
+    if (backgroundMode_ == "we" && !weWallpaperPath_.empty()) {
+        // 启动时后台预生成壁纸预览缩略图；缓存/预览作为首帧前占位，避免先闪默认背景。
+        const Ui::WeWallpaperEntry* curPreview = Ui::FindWeWallpaper(weWallpaperPath_);
+        if (curPreview != nullptr && !curPreview->previewPath.empty()) {
+            Ui::ThumbnailTextureFor(curPreview->previewPath, 512, 288);
+        }
     }
 
     // 游戏内放歌（虚拟麦克风 BILIMUSIC）设置；不自动开启，避免一启动就采集主麦
@@ -468,15 +480,7 @@ void App::init(GLFWwindow* window) {
     gameVoiceMicDevice_ = bili_.getSetting("gameVoice.micDevice");
     refreshGameVoiceState(true);
 
-    // 恢复音量与窗口位置/大小（Java 版同款 key）
-    const std::string savedVolume = bili_.getSetting("desktop.volume");
-    if (!savedVolume.empty()) {
-        try {
-            volume_ = std::max(0, std::min(100, std::stoi(savedVolume)));
-        } catch (const std::exception&) {
-        }
-    }
-    engine_.setVolume(volume_);  // 让引擎/播放条都从保存值开始
+    // 恢复窗口位置/大小（Java 版同款 key）
     if (window_ != nullptr) {
         const std::string geometry = bili_.getSetting("window.geometry");
         int x = 0, y = 0, w = 0, h = 0;
@@ -498,8 +502,6 @@ void App::init(GLFWwindow* window) {
     if (bili_.hasCookie()) {
         setStatus("正在验证 B 站登录态…");
         startLoginCheck();
-    } else if (engine_.ready()) {
-        setStatus("VLC " + engine_.version() + " · 未登录（登录后可解锁更高音质）");
     }
 }
 
@@ -528,10 +530,11 @@ void App::saveWindowState() {
 void App::shutdown() {
     media::AudioSpectrum::stop();
     saveWindowState();
+    if (engineInitThread_.joinable()) engineInitThread_.join();
     engine_.shutdown();
     gameVoice_.stop();
     Ui::WeWallpaperShutdown();
-    Ui::WebSceneProtoShutdown();
+    Ui::WebWallpaperShutdown();
 }
 
 void App::setStatus(const std::string& text, bool isError) {
@@ -1242,6 +1245,19 @@ void App::requestSeekPreview(double positionMs) {
 
 void App::tick() {
     pollAsync();
+    if (!engineInitDone_.load(std::memory_order_acquire)) return;
+    if (!engineInitApplied_) {
+        engineInitApplied_ = true;
+        if (engineInitOk_.load(std::memory_order_relaxed)) {
+            engine_.setVolumeDevice(utf8ToWide(selectedOutputDeviceId_));
+            engine_.setVolume(volume_);
+            if (!bili_.hasCookie()) {
+                setStatus("VLC " + engine_.version() + " · 未登录（登录后可解锁更高音质）");
+            }
+        } else {
+            setStatus("VLC 内核加载失败：" + engineInitError_, true);
+        }
+    }
     syncPlaybackState();
     checkSleepTimer();
     checkTrackEnd();
@@ -1916,7 +1932,7 @@ void App::drawBackgroundPanel() {
             {"aurora", "极光", "冷色极光氛围，随封面色彩变化", Icons::Bedtime},
             {"wallpaper", "桌面壁纸", "使用当前 Windows 桌面壁纸", Icons::Image},
             {"image", "本地图片", "从电脑里选一张图片作为背景", Icons::FolderOpen},
-            {"we", "Wallpaper Engine 壁纸", "本机工坊 / 自建壁纸库（当前支持视频壁纸）", Icons::GraphicEq},
+            {"we", "Wallpaper Engine 壁纸", "本机工坊 / 自建壁纸库（视频、场景与网页壁纸）", Icons::GraphicEq},
         };
         const float rowW = 520.0f;
         const float rowH = 54.0f;
@@ -1980,6 +1996,8 @@ void App::drawBackgroundPanel() {
             }
             if (waveOn) ImGui::PopStyleColor(3);
         }
+        ImGui::Spacing();
+        drawWePerformanceSelector();
         ImGui::Dummy(ImVec2(0.0f, 2.0f));
         ImGui::PushFont(Ui::GetFonts().small);
         ImGui::TextDisabled("更多背景与性能选项可在「设置」中调整");
@@ -2044,25 +2062,32 @@ void App::drawWePicker() {
         wePickerOpen_ = true;
         const std::vector<Ui::WeWallpaperEntry>& all = Ui::WeWallpapers(weScanRequested_);
         weScanRequested_ = false;
-        int playableCount = 0;
-        int sceneCount = 0;
-        int webCount = 0;
+        int playableVideo = 0;
+        int playableScene = 0;
+        int playableWeb = 0;
         int presetCount = 0;
         int otherCount = 0;
         for (const Ui::WeWallpaperEntry& e : all) {
-            if (e.playable) ++playableCount;
-            if (e.type == "scene") ++sceneCount;
-            else if (e.type == "web") ++webCount;
-            else if (e.type == "preset") ++presetCount;
-            else if (e.type == "picture" || e.type == "image") ++otherCount;
-            else if (e.type != "video") ++otherCount;
+            if (e.type == "video") {
+                if (e.playable) ++playableVideo;
+            } else if (e.type == "scene") {
+                if (e.playable) ++playableScene;
+            } else if (e.type == "web") {
+                if (e.playable) ++playableWeb;
+            } else if (e.type == "preset") {
+                ++presetCount;
+            } else if (e.type == "picture" || e.type == "image") {
+                ++otherCount;
+            } else {
+                ++otherCount;
+            }
         }
         ImGui::TextUnformatted("Wallpaper Engine 壁纸库（本机）");
         ImGui::SameLine();
         ImGui::TextDisabled("只读扫描 · 不需要 Wallpaper Engine 正在运行");
         ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 790.0f);
-        ImGui::TextDisabled("共 %d 个：视频 %d 个可立即用作背景；场景 %d、网页 %d 待第二阶段 WebView2 + WebWallGL；预设 %d、其他 %d 暂不可独立使用",
-                            (int)all.size(), playableCount, sceneCount, webCount, presetCount, otherCount);
+        ImGui::TextDisabled("共 %d 个：视频 %d、场景 %d、网页 %d 可立即用作背景（场景/网页由 WebView2 + WebWallGL 实时渲染）；预设 %d、其他 %d 暂不可独立使用",
+                            (int)all.size(), playableVideo, playableScene, playableWeb, presetCount, otherCount);
         ImGui::PopTextWrapPos();
         ImGui::Spacing();
         ImGui::SetNextItemWidth(300.0f);
@@ -2139,30 +2164,13 @@ void App::drawWePicker() {
                 ld->AddRectFilled(rp, ImVec2(rp.x + rowW, rp.y + rowH - 2.0f),
                                   current ? IM_COL32(0xEC, 0x41, 0x41, 56) : Ui::Colors::Hover, 10.0f);
             }
-            // 缩略图：jpg/png 预览；gif 预览不显示，用类型色占位
+            // 缩略图：后台线程读图并居中缩成 152×84 小图，主线程只上传小纹理；未就绪时用类型色占位。
             const ImVec2 thumbMin(rp.x + 10.0f, rp.y + 6.0f);
             const ImVec2 thumbMax(thumbMin.x + 76.0f, thumbMin.y + 42.0f);
             ImTextureID preview = 0;
-            if (!e.previewPath.empty()) preview = Ui::CoverTextureFor(std::string(), e.previewPath);
+            if (!e.previewPath.empty()) preview = Ui::ThumbnailTextureFor(e.previewPath, 152, 84);
             if (preview != 0) {
-                int tw = 0;
-                int th = 0;
-                Ui::CoverTextureSize(preview, &tw, &th);
-                ImVec2 uv0(0, 0), uv1(1, 1);
-                if (tw > 0 && th > 0) {
-                    const float ta = (float)tw / (float)th;
-                    const float target = 76.0f / 42.0f;
-                    if (ta > target) {
-                        const float v = target / ta;
-                        uv0.x = (1.0f - v) * 0.5f;
-                        uv1.x = uv0.x + v;
-                    } else {
-                        const float v = ta / target;
-                        uv0.y = (1.0f - v) * 0.5f;
-                        uv1.y = uv0.y + v;
-                    }
-                }
-                ld->AddImageRounded(preview, thumbMin, thumbMax, uv0, uv1,
+                ld->AddImageRounded(preview, thumbMin, thumbMax, ImVec2(0.0f, 0.0f), ImVec2(1.0f, 1.0f),
                                     IM_COL32(255, 255, 255, e.playable ? 235 : 140), 7.0f);
             } else {
                 ImU32 fill = IM_COL32(0x3A, 0x3A, 0x44, 200);
@@ -2183,9 +2191,9 @@ void App::drawWePicker() {
             // 右侧状态
             std::string status;
             if (current) status = "当前使用";
-            else if (e.playable) status = "视频 · 可立即使用";
+            else if (e.playable) status = Ui::WeWallpaperTypeLabel(e.type) + " · 可立即使用";
             else if (e.type == "scene" || e.type == "web")
-                status = Ui::WeWallpaperTypeLabel(e.type) + " · 第二阶段";
+                status = Ui::WeWallpaperTypeLabel(e.type) + " · 不可用";
             else if (e.type == "preset") status = "预设 · 不可独立使用";
             else if (e.type == "picture" || e.type == "image") status = "图片 · 暂未启用";
             else status = "其他 · 暂不支持";
@@ -2233,11 +2241,17 @@ void App::drawWePicker() {
         if (footer.empty()) {
             if (backgroundMode_ == "we" && !weWallpaperPath_.empty()) {
                 const Ui::WeWallpaperEntry* cur = Ui::FindWeWallpaper(weWallpaperPath_);
-                if (cur != nullptr)
+                if (cur != nullptr) {
                     footer = "当前使用：" + cur->title + "（" + Ui::WeWallpaperTypeLabel(cur->type) + "）";
-                else footer = "当前 WE 壁纸已不在本机库中，将回退封面氛围";
+                    if (cur->type == "scene" || cur->type == "web") {
+                        const std::string st = Ui::WebWallpaperStatusText();
+                        if (!st.empty()) footer += " · " + st;
+                    }
+                } else {
+                    footer = "当前 WE 壁纸已不在本机库中，将回退封面氛围";
+                }
             } else {
-                footer = "点选一张“视频”壁纸即可设为背景；Scene / 网页壁纸留待第二阶段 WebView2 + WebWallGL；依赖型预设不能独立使用。";
+                footer = "点选一张“可立即使用”的壁纸即可设为背景（视频由内置 libVLC 播放，场景/网页由 WebView2 + WebWallGL 实时渲染）；依赖型预设不能独立使用。";
             }
         }
         ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 790.0f);
@@ -2260,13 +2274,78 @@ void App::drawWePicker() {
     ImGui::PopStyleColor(12);
 }
 
+void App::setWePerformance(const std::string& profile) {
+    const std::string p = (profile == "saver" || profile == "high") ? profile : "balanced";
+    if (p == wePerformance_) return;
+    wePerformance_ = p;
+    bili_.setSetting("ui.we_performance", p);
+    Ui::WeWallpaperSetPerformance(p);
+    Ui::WebWallpaperSetPerformance(p);
+    const char* label = p == "saver" ? "省电" : (p == "high" ? "高清" : "均衡");
+    AppLog::info("App", std::string("WE 壁纸性能档位：") + label + "（" + p +
+                            "）· 视频/场景/网页壁纸按新档位重载");
+}
+
+void App::drawWePerformanceSelector() {
+    struct PerfOption {
+        const char* key;
+        const char* name;
+        const char* desc;
+    };
+    static const PerfOption kOptions[3] = {
+        {"saver", "省电（低配 / 核显 / 笔记本）",
+         "壁纸抓帧与解码分辨率降到约 70%，场景 24fps，简化后处理；更省 CPU / GPU / 电量。"},
+        {"balanced", "均衡（推荐）",
+         "窗口按实际像素、全屏按屏幕原生分辨率，场景 30fps、中等后处理；清晰与占用平衡。"},
+        {"high", "高清（独显高配）",
+         "窗口与全屏都按屏幕原生分辨率抓帧/解码，30fps、完整后处理；画面更细腻但更吃 CPU / GPU。"},
+    };
+    int idx = 1;
+    for (int i = 0; i < 3; ++i) {
+        if (wePerformance_ == kOptions[i].key) { idx = i; break; }
+    }
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted("WE 壁纸性能");
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(260.0f);
+    if (ImGui::BeginCombo("##we_perf_profile", kOptions[idx].name)) {
+        for (int i = 0; i < 3; ++i) {
+            const bool selected = i == idx;
+            ImGui::PushID(i);
+            if (ImGui::Selectable(kOptions[i].name, selected)) setWePerformance(kOptions[i].key);
+            ImGui::PopID();
+        }
+        ImGui::EndCombo();
+    }
+    ImGui::PushFont(Ui::GetFonts().small);
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 460.0f);
+    ImGui::TextDisabled("%s", kOptions[idx].desc);
+    ImGui::PopTextWrapPos();
+    ImGui::PopFont();
+}
+
+void App::drawTitleMarqueeOption() {
+    if (ImGui::Checkbox("长标题滚动显示", &titleMarqueeEnabled_)) {
+        bili_.setSetting("ui.title_marquee", titleMarqueeEnabled_ ? "1" : "0");
+        titleMarqueeStartTick_ = 0;
+        titleMarqueeTitle_.clear();
+        titleMarqueeWasScrolling_ = false;
+        AppLog::info("App", std::string("长标题滚动显示：") + (titleMarqueeEnabled_ ? "开" : "关"));
+    }
+    ImGui::PushFont(Ui::GetFonts().small);
+    ImGui::TextDisabled("标题过长时左右滚动展示完整标题；关闭则保持居中省略");
+    ImGui::PopFont();
+}
+
 void App::drawBackgroundLayer(ImDrawList* draw, float x, float y, float width, float height,
                               float alpha, bool nowPlaying) {
     if (draw == nullptr || width <= 1.0f || height <= 1.0f) return;
-    // 背景输出分辨率跟随当前显示尺寸：沉浸式/全屏/大窗口时提高视频壁纸的输出上限。
+    // 背景输出分辨率跟随当前显示尺寸（实际参数还要看 WE 性能档位）。
     const ImGuiIO& bgIo = ImGui::GetIO();
     Ui::WeWallpaperSetTargetSize((int)std::lround(width * bgIo.DisplayFramebufferScale.x),
                                  (int)std::lround(height * bgIo.DisplayFramebufferScale.y));
+    Ui::WebWallpaperSetTargetSize((int)std::lround(width * bgIo.DisplayFramebufferScale.x),
+                                  (int)std::lround(height * bgIo.DisplayFramebufferScale.y));
     const ImVec2 min(x, y);
     const ImVec2 max(x + width, y + height);
     std::string coverUrl;
@@ -2280,25 +2359,56 @@ void App::drawBackgroundLayer(ImDrawList* draw, float x, float y, float width, f
     ImTextureID texture = 0;
     bool imageMode = false;
     bool ambience = false;
-    // 第二阶段原型（仅环境变量开启）：WebView2 + WebWallGL 抓帧纹理优先作为背景。
-    ImTextureID protoTexture = 0;
-    int protoWidth = 0;
-    int protoHeight = 0;
-    if (Ui::WebSceneProtoActive()) {
-        protoTexture = Ui::WebSceneProtoTexture(&protoWidth, &protoHeight);
-    }
     ImTextureID weTexture = 0;
     int weWidth = 0;
     int weHeight = 0;
-    if (backgroundMode_ == "we") {
-        weTexture = Ui::WeWallpaperTexture(weWallpaperPath_, &weWidth, &weHeight);
+    ImTextureID prevTexture = 0;
+    int prevWidth = 0;
+    int prevHeight = 0;
+    float prevAlpha = 1.0f;
+    const Ui::WeWallpaperEntry* curEntry = nullptr;
+    if (backgroundMode_ == "we" && !weWallpaperPath_.empty()) {
+        curEntry = Ui::FindWeWallpaper(weWallpaperPath_);
+        if (curEntry != nullptr && (curEntry->type == "scene" || curEntry->type == "web")) {
+            // 场景/网页：WebView2 + WebWallGL；同时释放可能存在的视频解码器（旧帧保留作占位）。
+            Ui::WeWallpaperTexture(std::string());
+            weTexture = Ui::WebWallpaperTexture(curEntry->projectDir, curEntry->type, curEntry->entryFile,
+                                                &weWidth, &weHeight);
+            if (weTexture != 0) {
+                prevTexture = Ui::WebWallpaperPreviousTexture(&prevWidth, &prevHeight, &prevAlpha);
+            } else {
+                weTexture = Ui::WeWallpaperLastTexture(&weWidth, &weHeight);
+            }
+        } else if (curEntry != nullptr && curEntry->type == "video") {
+            // 视频：libVLC；同时释放场景/网页 WebView2（旧帧保留作占位）。
+            Ui::WebWallpaperTexture(std::string(), std::string(), std::string());
+            weTexture = Ui::WeWallpaperTexture(weWallpaperPath_, &weWidth, &weHeight);
+            if (weTexture != 0) {
+                prevTexture = Ui::WeWallpaperPreviousTexture(&prevWidth, &prevHeight, &prevAlpha);
+            } else {
+                weTexture = Ui::WebWallpaperLastTexture(&weWidth, &weHeight);
+            }
+        } else {
+            // 壁纸缺失/不可用或工程目录无有效条目：释放运行中的实例，先保留旧画面占位。
+            Ui::WeWallpaperTexture(std::string());
+            Ui::WebWallpaperTexture(std::string(), std::string(), std::string());
+            weTexture = Ui::WeWallpaperLastTexture(&weWidth, &weHeight);
+            if (weTexture == 0) weTexture = Ui::WebWallpaperLastTexture(&weWidth, &weHeight);
+        }
+        if (weTexture == 0 && curEntry != nullptr && !curEntry->previewPath.empty()) {
+            // 首次启动（无历史画面缓存）时用壁纸预览图先占位，避免先显示默认背景。
+            const ImTextureID pv = Ui::ThumbnailTextureFor(curEntry->previewPath, 512, 288);
+            if (pv != 0) {
+                weTexture = pv;
+                weWidth = 512;
+                weHeight = 288;
+            }
+        }
     } else {
-        Ui::WeWallpaperTexture(std::string());  // 切走时暂停/释放视频壁纸解码
+        Ui::WeWallpaperTexture(std::string());
+        Ui::WebWallpaperTexture(std::string(), std::string(), std::string());
     }
-    if (protoTexture != 0) {
-        texture = protoTexture;
-        imageMode = true;
-    } else if (backgroundMode_ == "wallpaper") {
+    if (backgroundMode_ == "wallpaper") {
         texture = Ui::WallpaperBackgroundTexture();
         imageMode = texture != 0;
     } else if (backgroundMode_ == "image") {
@@ -2316,32 +2426,36 @@ void App::drawBackgroundLayer(ImDrawList* draw, float x, float y, float width, f
         ambience = texture != 0;
     }
     if (texture != 0) {
-        int texW = 0, texH = 0;
-        if (protoTexture != 0) {
-            texW = protoWidth;
-            texH = protoHeight;
-        } else if (backgroundMode_ == "we") {
+        int texW = 0;
+        int texH = 0;
+        if (backgroundMode_ == "we" && weTexture != 0 && texture == weTexture) {
             texW = weWidth;
             texH = weHeight;
         } else {
             Ui::CoverTextureSize(texture, &texW, &texH);
         }
-        ImVec2 uv0(0.0f, 0.0f), uv1(1.0f, 1.0f);
-        if (texW > 0 && texH > 0) {
-            const float screenAspect = width / height;
-            const float texAspect = (float)texW / (float)texH;
-            if (texAspect > screenAspect) {
-                const float visible = screenAspect / texAspect;
-                uv0.x = (1.0f - visible) * 0.5f;
-                uv1.x = uv0.x + visible;
-            } else {
-                const float visible = texAspect / screenAspect;
-                uv0.y = (1.0f - visible) * 0.5f;
-                uv1.y = uv0.y + visible;
+        auto drawCover = [&](ImTextureID tex, int tw, int th, float layerAlpha) {
+            if (tex == 0 || layerAlpha <= 0.0f) return;
+            ImVec2 uv0(0.0f, 0.0f), uv1(1.0f, 1.0f);
+            if (tw > 0 && th > 0) {
+                const float screenAspect = width / height;
+                const float texAspect = (float)tw / (float)th;
+                if (texAspect > screenAspect) {
+                    const float visible = screenAspect / texAspect;
+                    uv0.x = (1.0f - visible) * 0.5f;
+                    uv1.x = uv0.x + visible;
+                } else {
+                    const float visible = texAspect / screenAspect;
+                    uv0.y = (1.0f - visible) * 0.5f;
+                    uv1.y = uv0.y + visible;
+                }
             }
-        }
+            draw->AddImage(tex, min, max, uv0, uv1,
+                           fadeImColor(IM_COL32(255, 255, 255, 255), alpha * std::clamp(layerAlpha, 0.0f, 1.0f)));
+        };
         if (ambience) {
             // 轻微呼吸/漂移：裁掉边缘一小圈再缓慢平移 UV，不会露边
+            ImVec2 uv0(0.0f, 0.0f), uv1(1.0f, 1.0f);
             const float t = (float)ImGui::GetTime();
             const float dx = std::sin(t * 0.11f) * 0.010f + std::cos(t * 0.06f) * 0.004f;
             const float dy = std::cos(t * 0.09f) * 0.008f;
@@ -2351,8 +2465,14 @@ void App::drawBackgroundLayer(ImDrawList* draw, float x, float y, float width, f
             const float hv = (uv1.y - uv0.y) * 0.5f * 0.93f;
             uv0 = ImVec2(cu - hu + dx, cv - hv + dy);
             uv1 = ImVec2(cu + hu + dx, cv + hv + dy);
+            draw->AddImage(texture, min, max, uv0, uv1, fadeImColor(IM_COL32(255, 255, 255, 255), alpha));
+        } else if (prevTexture != 0 && prevTexture != texture) {
+            // 新壁纸/新档位首帧已到：旧帧垫底，新帧从 alpha 0 淡入到 1（约 280ms）。
+            drawCover(prevTexture, prevWidth, prevHeight, 1.0f);
+            drawCover(texture, texW, texH, prevAlpha);
+        } else {
+            drawCover(texture, texW, texH, 1.0f);
         }
-        draw->AddImage(texture, min, max, uv0, uv1, fadeImColor(IM_COL32(255, 255, 255, 255), alpha));
     } else {
         draw->AddRectFilledMultiColor(min, max, fadeImColor(IM_COL32(0x18, 0x18, 0x22, 255), alpha),
                                       fadeImColor(IM_COL32(0x18, 0x18, 0x22, 255), alpha),
@@ -2362,7 +2482,7 @@ void App::drawBackgroundLayer(ImDrawList* draw, float x, float y, float width, f
     if (imageMode) {
         // 壁纸/图片/视频模式：压暗 + 上下渐变，保证界面文字可读。
         // 视频画面亮部变化大（雪景/天空），压暗比其他图片略重一些。
-        const bool videoBackground = backgroundMode_ == "we" || protoTexture != 0;
+        const bool videoBackground = backgroundMode_ == "we";
         const int whole = nowPlaying ? (videoBackground ? 0x70 : 0x48) : (videoBackground ? 0x96 : 0x86);
         draw->AddRectFilled(min, max, fadeImColor(IM_COL32(0, 0, 0, whole), alpha));
         const int topA = nowPlaying ? (videoBackground ? 0x40 : 0x24) : (videoBackground ? 0x4C : 0x3C);
@@ -2396,6 +2516,9 @@ void App::openImmersive() {
     immersiveCenterDockTimer_ = 0.0f;
     immersiveSettingsRequested_ = false;
     immersiveModeTip_.clear();
+    titleMarqueeStartTick_ = 0;
+    titleMarqueeTitle_.clear();
+    titleMarqueeWasScrolling_ = false;
     media::AudioSpectrum::start();  // 沉浸模式期间才采集频谱（对齐 Java 版）
     AppLog::info("App", "打开沉浸模式（自下而上滑入）");
 }
@@ -2563,7 +2686,6 @@ void App::drawImmersive() {
     const Ui::ColorPalette palette =
         Ui::PaletteForCover(coverUrl, coverPath, currentTitle + "|" + currentArtist);
     const ImU32 accentRaw = IM_COL32(palette.a[0], palette.a[1], palette.a[2], 255);
-    const ImU32 accent = fade(accentRaw);
     const ImU32 accentPlayer = fadePlayer(accentRaw);
     const ImU32 accentStage = fadeStage(accentRaw);
     const bool hasCurrent = playingSongId_ >= 0 && npSong != nullptr;
@@ -2618,18 +2740,24 @@ void App::drawImmersive() {
         return std::string(buffer);
     };
     // 按比例缩放字号并做省略号截断（TextEllipsis 使用字体原生字号，不适合缩放的沉浸页）
+    // centerX/centerBlend>0 时：文字以 centerX 为中心水平居中，centerBlend 用于从左对齐平移到居中。
     auto ellipsis = [&](const std::string& text, float maxWidth, ImFont* font, float fontSize,
-                        ImU32 color, ImVec2 pos) {
+                        ImU32 color, ImVec2 pos, float centerX = 0.0f, float centerBlend = 0.0f) {
         std::string out = text;
-        if (Ui::MeasureRichText(font, fontSize, out) > maxWidth) {
+        float textWidth = Ui::MeasureRichText(font, fontSize, out);
+        if (textWidth > maxWidth) {
             while (!out.empty() && Ui::MeasureRichText(font, fontSize, out + "…") > maxWidth) {
                 size_t cut = out.size() - 1;
                 while (cut > 0 && ((unsigned char)out[cut] & 0xC0) == 0x80) --cut;
                 out.erase(cut);
             }
             out += "…";
+            textWidth = Ui::MeasureRichText(font, fontSize, out);
         }
-        if (!out.empty()) Ui::DrawRichText(font, fontSize, pos, color, out);
+        if (!out.empty()) {
+            const float drawX = pos.x + (centerX - textWidth * 0.5f - pos.x) * centerBlend;
+            Ui::DrawRichText(font, fontSize, ImVec2(drawX, pos.y), color, out);
+        }
     };
 
     // ---------------- 背景：封面取色 / 桌面壁纸 / 本地图片 ----------------
@@ -2856,8 +2984,50 @@ void App::drawImmersive() {
     draw->AddRect(ImVec2(leftX, coverY), ImVec2(leftX + coverSize, coverY + coverSize),
                   fadePlayer(IM_COL32(255, 255, 255, 36)), px(24), 0, px(1));
     const float textY = coverY + coverSize + px(24);
-    ellipsis(currentTitle, coverSize + px(96), Ui::GetFonts().xl, px(28),
-             fadePlayer(IM_COL32(255, 255, 255, 255)), ImVec2(leftX, textY));
+    // 无论封面在左侧还是居中布局，标题都以封面水平中心为轴居中显示；
+    // 居中布局（封面在页面中央）可用更宽的上限，左侧布局沿用原有宽度避免挤压右侧舞台。
+    const float titleMaxLeft = coverSize + px(96);
+    const float titleMaxCenter = std::min(width - px(96), px(560));
+    const float titleMaxW = titleMaxLeft + (titleMaxCenter - titleMaxLeft) * centerBlend;
+    ImFont* const titleFont = Ui::GetFonts().xl;
+    const float titleFontSize = px(28);
+    const float titleFullW = Ui::MeasureRichText(titleFont, titleFontSize, currentTitle);
+    const bool titleNeedsScroll = titleMarqueeEnabled_ && titleFullW > titleMaxW + 0.5f;
+    if (titleNeedsScroll) {
+        // 长标题：以封面中心为视口，开头停顿后始终向左循环滚动（不回滚）：
+        // 标题整体向左移出后，间距 gap 之后从右侧无缝接上同一标题（周期 = 全宽 + gap）。
+        const uint64_t nowTick = GetTickCount64();
+        if (!titleMarqueeWasScrolling_ || titleMarqueeTitle_ != currentTitle || titleMarqueeStartTick_ == 0) {
+            titleMarqueeTitle_ = currentTitle;
+            titleMarqueeStartTick_ = nowTick;
+            titleMarqueeWasScrolling_ = true;
+        }
+        const float gap = px(72.0f);
+        const float speed = std::max(20.0f, px(52.0f));
+        const double holdStartMs = 1200.0;
+        const double cycleDist = (double)titleFullW + (double)gap;
+        const double elapsedMs = (double)(nowTick - titleMarqueeStartTick_);
+        const double scrollMs = elapsedMs > holdStartMs ? elapsedMs - holdStartMs : 0.0;
+        const float offset = (float)std::fmod(scrollMs * (double)speed / 1000.0, cycleDist);
+        const float viewportLeft = coverCenter.x - titleMaxW * 0.5f;
+        const ImVec2 clipMin(viewportLeft, textY - px(4.0f));
+        const ImVec2 clipMax(viewportLeft + titleMaxW, textY + titleFontSize + px(8.0f));
+        draw->PushClipRect(clipMin, clipMax, true);
+        const ImU32 titleColor = fadePlayer(IM_COL32(255, 255, 255, 255));
+        Ui::DrawRichText(titleFont, titleFontSize, ImVec2(viewportLeft - offset, textY),
+                         titleColor, currentTitle);
+        Ui::DrawRichText(titleFont, titleFontSize,
+                         ImVec2(viewportLeft - offset + titleFullW + gap, textY),
+                         titleColor, currentTitle);
+        draw->PopClipRect();
+    } else {
+        titleMarqueeWasScrolling_ = false;
+        titleMarqueeTitle_.clear();
+        titleMarqueeStartTick_ = 0;
+        ellipsis(currentTitle, titleMaxW, titleFont, titleFontSize,
+                 fadePlayer(IM_COL32(255, 255, 255, 255)), ImVec2(leftX, textY),
+                 coverCenter.x, 1.0f);
+    }
     const float artistY = textY + px(40);
     ellipsis(currentArtist, coverSize + px(96), Ui::GetFonts().body, px(16),
              fadePlayer(IM_COL32(255, 255, 255, 0xB8)), ImVec2(leftX, artistY));
@@ -3299,6 +3469,7 @@ void App::drawImmersive() {
         if (ImGui::Checkbox("空闲时不居中", &immersiveNoCenter_)) {
             bili_.setSetting("ui.immersive_no_center", immersiveNoCenter_ ? "1" : "0");
         }
+        drawTitleMarqueeOption();
         ImGui::PushFont(Ui::GetFonts().small);
         if (immersiveKeepRight_) {
             ImGui::TextDisabled("右侧卡片常驻，仅顶部栏渐隐");
@@ -3394,6 +3565,7 @@ void App::drawImmersive() {
 }
 
 void App::togglePlayback() {
+    if (!engineInitDone_.load(std::memory_order_acquire)) return;
     AppLog::info("App", "切换播放/暂停（托盘或全局媒体键）");
     if (!hasMedia_) {
         playFirstPlayable();
@@ -3424,11 +3596,13 @@ void App::togglePlayback() {
 }
 
 void App::playNext() {
+    if (!engineInitDone_.load(std::memory_order_acquire)) return;
     AppLog::info("App", "下一首（托盘或全局媒体键）");
     stepSong(1);
 }
 
 void App::playPrevious() {
+    if (!engineInitDone_.load(std::memory_order_acquire)) return;
     AppLog::info("App", "上一首（托盘或全局媒体键）");
     stepSong(-1);
 }
@@ -5255,6 +5429,10 @@ void App::drawM3Dialogs() {
             ImGui::TextDisabled("丝绸/烟雾/极光会从当前封面提取主色，并随歌曲变化");
         }
         ImGui::Spacing();
+        drawWePerformanceSelector();
+        ImGui::Spacing();
+        drawTitleMarqueeOption();
+        ImGui::Spacing();
         if (ImGui::Button("打开数据目录", ImVec2(150.0f, 32.0f))) openDataFolder();
         ImGui::SameLine();
         if (ImGui::Button("播放缓存设置…", ImVec2(150.0f, 32.0f))) {
@@ -5689,6 +5867,15 @@ void App::drawDialogs() {
 
 void App::draw() {
     ImGuiIO& io = ImGui::GetIO();
+    if (!engineInitDone_.load(std::memory_order_acquire)) {
+        ImDrawList* dl = ImGui::GetBackgroundDrawList();
+        dl->AddRectFilled(ImVec2(0.0f, 0.0f), io.DisplaySize, IM_COL32(10, 11, 15, 255));
+        const char* msg = "正在启动音频引擎…";
+        const ImVec2 ts = ImGui::CalcTextSize(msg);
+        dl->AddText(ImVec2((io.DisplaySize.x - ts.x) * 0.5f, (io.DisplaySize.y - ts.y) * 0.5f),
+                    IM_COL32(232, 234, 240, 255), msg);
+        return;
+    }
 
     // 沉浸模式快捷键（Java 版对齐）：空格 播放/暂停、[ ] 切歌、Esc 退出、F11 全屏切换
     // 注意：此处尚未 Begin 窗口，只能按 AnyPopup 查询（不能用按名字的 IsPopupOpen）

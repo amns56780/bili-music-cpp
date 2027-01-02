@@ -30,6 +30,7 @@
 #include "ui/ImageCache.h"
 #include "ui/MenuBlur.h"
 #include "ui/WeWallpaper.h"
+#include "ui/WebSceneWallpaper.h"
 #include "ui/WindowFrame.h"
 
 namespace {
@@ -235,6 +236,9 @@ int main(int argc, char** argv) {
     glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
     // 无边框窗口：标题栏由 Ui::DrawTitleBar 自己画（和 Java 版一致）
     glfwWindowHint(GLFW_DECORATED, GLFW_FALSE);
+    // 全屏时失焦不要自动最小化：GLFW 默认 GLFW_AUTO_ICONIFY=true，会在 WM_KILLFOCUS 时
+    // 调 ShowWindow(SW_MINIMIZE)，用户切到别的窗口/通知抢焦点后界面会“消失”需点回来。
+    glfwWindowHint(GLFW_AUTO_ICONIFY, GLFW_FALSE);
 
     // 窗口标题和 Java 版保持一致（"bilimusic"），方便沿用旧的截图/自动化脚本
     GLFWwindow* window = glfwCreateWindow(1240, 860, "bilimusic", nullptr, nullptr);
@@ -294,7 +298,14 @@ int main(int argc, char** argv) {
     tray.init("bilimusic", trayCallbacks);
 
     bool preventSleep = false;
+    auto nextFrameTime = std::chrono::steady_clock::now();
     while (!glfwWindowShouldClose(window)) {
+        // 界面帧率上限：前台 60fps、失焦 30fps，避免 144Hz 屏幕上空转重绘；壁纸帧率在 WebSceneWallpaper 内单独控制。
+        const auto beforeWait = std::chrono::steady_clock::now();
+        if (beforeWait < nextFrameTime) {
+            const double waitSeconds = std::chrono::duration<double>(nextFrameTime - beforeWait).count();
+            if (waitSeconds > 0.0005) glfwWaitEventsTimeout(waitSeconds);
+        }
         glfwPollEvents();
         // 后台（收进托盘）也要跑播放状态/自动切歌/异步事件，不能只在 draw() 里做
         app.tick();
@@ -328,10 +339,13 @@ int main(int argc, char** argv) {
         }
         if (IsWindowVisible(nativeWindow) == FALSE || glfwGetWindowAttrib(window, GLFW_ICONIFIED) != 0) {
             Ui::WeWallpaperSetSuspended(true);
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            Ui::WebWallpaperSetSuspended(true);
+            glfwWaitEventsTimeout(0.05);
+            nextFrameTime = std::chrono::steady_clock::now();
             continue;
         }
         Ui::WeWallpaperSetSuspended(false);
+        Ui::WebWallpaperSetSuspended(false);
 
         ImGui_ImplOpenGL3_NewFrame();
         ImGui_ImplGlfw_NewFrame();
@@ -339,6 +353,7 @@ int main(int argc, char** argv) {
 
         Ui::MenuBlurBeginFrame();
         Ui::PumpImageCache();
+        Ui::WebWallpaperSetForeground(glfwGetWindowAttrib(window, GLFW_FOCUSED) != 0);
         app.draw();
 
         ImGui::Render();
@@ -353,6 +368,11 @@ int main(int argc, char** argv) {
             ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
         }
         glfwSwapBuffers(window);
+        const auto frameEnd = std::chrono::steady_clock::now();
+        const bool focused = glfwGetWindowAttrib(window, GLFW_FOCUSED) != 0;
+        const auto interval = focused ? std::chrono::microseconds(16667) : std::chrono::microseconds(33333);
+        const auto scheduled = nextFrameTime + interval;
+        nextFrameTime = scheduled > frameEnd ? scheduled : frameEnd + interval;
     }
 
     SetThreadExecutionState(ES_CONTINUOUS);

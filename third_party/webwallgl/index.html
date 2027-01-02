@@ -3,8 +3,41 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>BiliMusic · WebWallGL prototype</title>
+<title>BiliMusic · WebWallGL</title>
 <style>html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#000}#wp{position:fixed;inset:0}</style>
+<script>
+(function () {
+  if (window.__biliRafLimited) return;
+  window.__biliRafLimited = true;
+  var nativeRaf = window.requestAnimationFrame.bind(window);
+  var minStep = 1000 / 30, lastTs = 0, nextId = 1, queue = [], scheduled = false;
+  function tick(ts) {
+    scheduled = false;
+    if (ts - lastTs < minStep - 0.5) { scheduled = true; nativeRaf(tick); return; }
+    lastTs = ts;
+    var items = queue; queue = [];
+    for (var i = 0; i < items.length; i++) {
+      if (items[i] && !items[i].dead) {
+        try { items[i].cb(ts); } catch (err) { (function (e) { setTimeout(function () { throw e; }, 0); })(err); }
+      }
+    }
+    if (queue.length) { scheduled = true; nativeRaf(tick); }
+  }
+  window.requestAnimationFrame = function (cb) {
+    var id = nextId++;
+    queue.push({ id: id, cb: cb, dead: false });
+    if (!scheduled && queue.length) { scheduled = true; nativeRaf(tick); }
+    return id;
+  };
+  window.cancelAnimationFrame = function (id) {
+    for (var i = 0; i < queue.length; i++) { if (queue[i].id === id) { queue[i].dead = true; break; } }
+  };
+  window.__biliSetRafFps = function (fps) {
+    var n = Number(fps);
+    if (n > 0) { minStep = 1000 / Math.max(1, Math.min(60, n)); }
+  };
+})();
+</script>
 </head>
 <body>
 <div id="wp"></div>
@@ -14,17 +47,37 @@
   var status = "boot";
   window.__weProtoState = function () { return status; };
   try {
-    var rawBase = new URLSearchParams(location.search).get("wallpaper") || "/wallpaper/";
+    var params = new URLSearchParams(location.search);
+    var rawBase = params.get("wallpaper") || "/wallpaper/";
+    var profile = params.get("profile") || "balanced";
     var base = rawBase.indexOf("http") === 0 ? rawBase : (location.origin + rawBase);
     var mod = window.WebWallGL;
     if (!mod || typeof mod.mount !== "function") throw new Error("WebWallGL global missing");
     status = "mounting";
-    var player = await mod.mount(document.getElementById("wp"), {
+    var mountOptions = {
       source: mod.httpSource(base),
       scriptTrust: "off",
       autoplay: true,
       background: true
-    });
+    };
+    if (profile === "saver") {
+      mountOptions.fps = 24;
+      mountOptions.renderDpr = 0.75;
+      mountOptions.quality = { postProcessing: "low", particles: "medium", shadows: "low" };
+    } else if (profile === "high") {
+      mountOptions.fps = 30;
+      mountOptions.renderDpr = 1;
+      mountOptions.quality = { postProcessing: "high" };
+    } else {
+      mountOptions.fps = 30;
+      mountOptions.renderDpr = 1;
+      mountOptions.quality = { postProcessing: "medium" };
+    }
+    var player = await mod.mount(document.getElementById("wp"), mountOptions);
+    window.__biliWallpaperSetFps = function (fps) {
+      if (typeof window.__biliSetRafFps === "function") window.__biliSetRafFps(fps);
+      try { if (player && typeof player.setFps === "function") player.setFps(fps); } catch (e) {}
+    };
     window.__weProtoPlayer = player;
     status = "mounted";
     console.log("WE prototype mounted: " + base);

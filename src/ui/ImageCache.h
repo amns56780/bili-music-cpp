@@ -3,6 +3,7 @@
 #include <imgui.h>
 
 #include <string>
+#include <vector>
 
 // 封面图纹理缓存：
 // - 本地文件（coverPath）同步加载
@@ -11,6 +12,15 @@
 namespace Ui {
 
 ImTextureID CoverTextureFor(const std::string& coverUrl, const std::string& coverPath);
+
+// 壁纸库预览缩略图：后台线程读图、居中裁剪并缩放到 width×height；主线程只上传小纹理。
+// 未就绪返回 0，调用方显示占位，不阻塞 UI 线程。
+ImTextureID ThumbnailTextureFor(const std::string& path, int width, int height);
+
+// 最近一次显示过的 WE 壁纸画面缓存（RGB，最大 1600 宽），用于启动/切换时占位，
+// 避免先闪默认背景。key 标识壁纸（类型/目录/入口），不匹配时不会使用旧缓存。
+bool WallpaperLastFrameLoad(const std::string& key, std::vector<unsigned char>* rgb, int* width, int* height);
+void WallpaperLastFrameSaveAsync(const std::string& key, const unsigned char* rgb, int width, int height);
 
 // 查询纹理原始像素尺寸（用于按 Java 版 ContentScale.Crop 居中裁切）
 bool CoverTextureSize(ImTextureID texture, int* width, int* height);

@@ -20,10 +20,13 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
+#include <deque>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <utility>
 #include <map>
 #include <mutex>
@@ -59,6 +62,27 @@ std::mutex gMutex;
 std::map<std::string, Entry> gEntries;
 std::atomic<int> gInFlight{0};
 
+// 壁纸库缩略图：与封面缓存分开，后台解码并缩放，主线程只上传小纹理。
+struct ThumbEntry {
+    ImTextureID texture = 0;
+    std::vector<unsigned char> readyPixels;
+    int width = 0;
+    int height = 0;
+    bool ready = false;
+    bool failed = false;
+};
+struct ThumbJob {
+    std::string key;
+    std::string path;
+    int width = 0;
+    int height = 0;
+};
+std::map<std::string, ThumbEntry> gThumbs;
+std::mutex gThumbMutex;
+std::condition_variable gThumbCv;
+std::deque<ThumbJob> gThumbJobs;
+bool gThumbWorkersStarted = false;
+
 std::wstring utf8ToWide(const std::string& text) {
     if (text.empty()) return {};
     const int size = MultiByteToWideChar(CP_UTF8, 0, text.c_str(), (int)text.size(), nullptr, 0);
@@ -81,6 +105,76 @@ std::vector<unsigned char> readWholeFile(const std::string& path) {
     }
     std::fclose(file);
     return bytes;
+}
+
+std::vector<unsigned char> makeCoverThumb(const unsigned char* src, int sw, int sh, int tw, int th) {
+    std::vector<unsigned char> out((size_t)tw * (size_t)th * 4, 0);
+    if (src == nullptr || sw <= 0 || sh <= 0 || tw <= 0 || th <= 0) return out;
+    const double targetAspect = (double)tw / (double)th;
+    const double srcAspect = (double)sw / (double)sh;
+    int cw = sw;
+    int ch = sh;
+    if (srcAspect > targetAspect) cw = (int)std::lround((double)sh * targetAspect);
+    else ch = (int)std::lround((double)sw / targetAspect);
+    cw = std::max(1, std::min(sw, cw));
+    ch = std::max(1, std::min(sh, ch));
+    const int ox = (sw - cw) / 2;
+    const int oy = (sh - ch) / 2;
+    for (int y = 0; y < th; ++y) {
+        for (int x = 0; x < tw; ++x) {
+            unsigned acc[4] = {0, 0, 0, 0};
+            int n = 0;
+            for (int sy = 0; sy < 4; ++sy) {
+                const int py = std::min(sh - 1, std::max(0, oy + (int)(((double)y + (sy + 0.5) / 4.0) * ch / th)));
+                for (int sx = 0; sx < 4; ++sx) {
+                    const int px = std::min(sw - 1, std::max(0, ox + (int)(((double)x + (sx + 0.5) / 4.0) * cw / tw)));
+                    const unsigned char* p = src + ((size_t)py * (size_t)sw + (size_t)px) * 4;
+                    acc[0] += p[0]; acc[1] += p[1]; acc[2] += p[2]; acc[3] += p[3];
+                    ++n;
+                }
+            }
+            unsigned char* d = out.data() + ((size_t)y * (size_t)tw + (size_t)x) * 4;
+            d[0] = (unsigned char)(acc[0] / n);
+            d[1] = (unsigned char)(acc[1] / n);
+            d[2] = (unsigned char)(acc[2] / n);
+            d[3] = (unsigned char)(acc[3] / n);
+        }
+    }
+    return out;
+}
+
+void thumbWorker() {
+    for (;;) {
+        ThumbJob job;
+        {
+            std::unique_lock<std::mutex> lock(gThumbMutex);
+            gThumbCv.wait(lock, [] { return !gThumbJobs.empty(); });
+            job = std::move(gThumbJobs.front());
+            gThumbJobs.pop_front();
+        }
+        std::vector<unsigned char> bytes = readWholeFile(job.path);
+        int sw = 0, sh = 0, n = 0;
+        unsigned char* pixels = nullptr;
+        if (!bytes.empty()) {
+            pixels = stbi_load_from_memory(bytes.data(), (int)bytes.size(), &sw, &sh, &n, 4);
+        }
+        std::vector<unsigned char> scaled;
+        if (pixels != nullptr && sw > 0 && sh > 0) {
+            scaled = makeCoverThumb(pixels, sw, sh, job.width, job.height);
+            stbi_image_free(pixels);
+        }
+        std::lock_guard<std::mutex> lock(gMutex);
+        auto it = gThumbs.find(job.key);
+        if (it == gThumbs.end()) continue;
+        if (!scaled.empty()) {
+            it->second.readyPixels = std::move(scaled);
+            it->second.width = job.width;
+            it->second.height = job.height;
+            it->second.ready = true;
+        } else {
+            it->second.failed = true;
+        }
+    }
 }
 
 uint32_t hashSeed(const std::string& s) {
@@ -333,6 +427,132 @@ ImTextureID CoverTextureFor(const std::string& coverUrl, const std::string& cove
     return 0;
 }
 
+ImTextureID ThumbnailTextureFor(const std::string& path, int width, int height) {
+    if (path.empty()) return 0;
+    const int w = std::max(16, std::min(512, width));
+    const int h = std::max(16, std::min(512, height));
+    const std::string key = std::to_string(w) + "x" + std::to_string(h) + "|" + path;
+    std::lock_guard<std::mutex> lock(gMutex);
+    auto it = gThumbs.find(key);
+    if (it != gThumbs.end()) return it->second.texture;
+    if (gThumbs.size() >= 400) return 0;
+    if (!gThumbWorkersStarted) {
+        gThumbWorkersStarted = true;
+        for (int i = 0; i < 2; ++i) std::thread(thumbWorker).detach();
+    }
+    gThumbs[key] = ThumbEntry();
+    {
+        std::lock_guard<std::mutex> qlock(gThumbMutex);
+        gThumbJobs.push_back(ThumbJob{key, path, w, h});
+    }
+    gThumbCv.notify_one();
+    return 0;
+}
+
+namespace {
+std::wstring wallpaperCacheFileW() {
+    wchar_t home[32768] = {};
+    const DWORD n = GetEnvironmentVariableW(L"USERPROFILE", home, (DWORD)(sizeof(home) / sizeof(home[0])));
+    std::filesystem::path dir;
+    if (n > 0) {
+        dir = std::filesystem::path(std::wstring(home, n)) / L".bilimusic" / L"cache";
+    } else {
+        wchar_t tempPath[MAX_PATH] = {};
+        GetTempPathW(MAX_PATH, tempPath);
+        dir = std::filesystem::path(tempPath) / L"bilimusic";
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    return (dir / L"wallpaper-last.bin").wstring();
+}
+}  // namespace
+
+bool WallpaperLastFrameLoad(const std::string& key, std::vector<unsigned char>* rgb, int* width,
+                            int* height) {
+    if (width != nullptr) *width = 0;
+    if (height != nullptr) *height = 0;
+    if (key.empty() || rgb == nullptr) return false;
+    FILE* f = _wfopen(wallpaperCacheFileW().c_str(), L"rb");
+    if (f == nullptr) return false;
+    char magic[8] = {};
+    int w = 0, h = 0, keyLen = 0;
+    bool ok = std::fread(magic, 1, 8, f) == 8 && std::memcmp(magic, "BMWBG001", 8) == 0 &&
+              std::fread(&w, sizeof(int), 1, f) == 1 && std::fread(&h, sizeof(int), 1, f) == 1 &&
+              std::fread(&keyLen, sizeof(int), 1, f) == 1;
+    if (!ok || w <= 0 || h <= 0 || w > 4096 || h > 4096 || keyLen <= 0 || keyLen > (1 << 20)) {
+        std::fclose(f);
+        return false;
+    }
+    std::string storedKey((size_t)keyLen, '\0');
+    ok = std::fread(storedKey.data(), 1, (size_t)keyLen, f) == (size_t)keyLen;
+    if (!ok || storedKey != key) {
+        std::fclose(f);
+        return false;
+    }
+    const size_t bytes = (size_t)w * (size_t)h * 3;
+    rgb->resize(bytes);
+    ok = std::fread(rgb->data(), 1, bytes, f) == bytes;
+    std::fclose(f);
+    if (!ok) {
+        rgb->clear();
+        return false;
+    }
+    if (width != nullptr) *width = w;
+    if (height != nullptr) *height = h;
+    return true;
+}
+
+void WallpaperLastFrameSaveAsync(const std::string& key, const unsigned char* rgb, int width,
+                                 int height) {
+    if (key.empty() || rgb == nullptr || width <= 0 || height <= 0) return;
+    static std::atomic<bool> saving{false};
+    if (saving.exchange(true)) return;
+    int tw = width;
+    int th = height;
+    if (tw > 1600) {
+        th = std::max(1, (int)std::lround((double)height * 1600.0 / (double)width));
+        tw = 1600;
+    }
+    std::vector<unsigned char> src(rgb, rgb + (size_t)width * (size_t)height * 3);
+    std::thread([key, src = std::move(src), width, height, tw, th]() {
+        std::vector<unsigned char> out((size_t)tw * (size_t)th * 3);
+        for (int y = 0; y < th; ++y) {
+            const int sy = std::min(height - 1, (int)((long long)y * height / th));
+            for (int x = 0; x < tw; ++x) {
+                const int sx = std::min(width - 1, (int)((long long)x * width / tw));
+                const unsigned char* p = src.data() + ((size_t)sy * (size_t)width + (size_t)sx) * 3;
+                unsigned char* d = out.data() + ((size_t)y * (size_t)tw + (size_t)x) * 3;
+                d[0] = p[0];
+                d[1] = p[1];
+                d[2] = p[2];
+            }
+        }
+        static std::atomic<unsigned> seq{0};
+        const std::wstring finalPath = wallpaperCacheFileW();
+        const std::wstring tempPath = finalPath + L".tmp." +
+                                      std::to_wstring((unsigned long)GetCurrentProcessId()) + L"." +
+                                      std::to_wstring(seq.fetch_add(1));
+        FILE* f = _wfopen(tempPath.c_str(), L"wb");
+        bool ok = f != nullptr;
+        if (ok) {
+            const char magic[8] = {'B', 'M', 'W', 'B', 'G', '0', '0', '1'};
+            const int keyLen = (int)key.size();
+            ok = std::fwrite(magic, 1, 8, f) == 8 && std::fwrite(&tw, sizeof(int), 1, f) == 1 &&
+                 std::fwrite(&th, sizeof(int), 1, f) == 1 &&
+                 std::fwrite(&keyLen, sizeof(int), 1, f) == 1 &&
+                 std::fwrite(key.data(), 1, (size_t)keyLen, f) == (size_t)keyLen &&
+                 std::fwrite(out.data(), 1, out.size(), f) == out.size();
+            std::fclose(f);
+            if (ok) {
+                ok = MoveFileExW(tempPath.c_str(), finalPath.c_str(),
+                                 MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+            }
+            if (!ok) DeleteFileW(tempPath.c_str());
+        }
+        saving.store(false);
+    }).detach();
+}
+
 ImTextureID AppIconTexture() {
     static ImTextureID cached = 0;
     static bool tried = false;
@@ -369,6 +589,23 @@ void PumpImageCache() {
     for (auto& item : gEntries) {
         if (item.second.ready) uploadTexture(item.second);
     }
+    for (auto& item : gThumbs) {
+        ThumbEntry& t = item.second;
+        if (!t.ready || t.readyPixels.empty() || t.width <= 0 || t.height <= 0) continue;
+        GLuint texture = 0;
+        glGenTextures(1, &texture);
+        glBindTexture(GL_TEXTURE_2D, texture);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, t.width, t.height, 0, GL_RGBA, GL_UNSIGNED_BYTE,
+                     t.readyPixels.data());
+        t.texture = (ImTextureID)(intptr_t)texture;
+        t.ready = false;
+        t.readyPixels.clear();
+        t.readyPixels.shrink_to_fit();
+    }
 }
 
 void ClearImageCache() {
@@ -380,6 +617,17 @@ void ClearImageCache() {
         }
     }
     gEntries.clear();
+    for (auto& item : gThumbs) {
+        if (item.second.texture != 0) {
+            GLuint texture = (GLuint)(intptr_t)item.second.texture;
+            glDeleteTextures(1, &texture);
+        }
+    }
+    gThumbs.clear();
+    {
+        std::lock_guard<std::mutex> qlock(gThumbMutex);
+        gThumbJobs.clear();
+    }
 }
 
 

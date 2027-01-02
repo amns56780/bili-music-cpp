@@ -29,6 +29,7 @@
 #endif
 #include <nlohmann/json.hpp>
 
+#include "ui/ImageCache.h"
 #include "util/AppLog.h"
 
 namespace Ui {
@@ -257,7 +258,7 @@ void scanProjectDirectory(const fs::path& root, const std::string& source,
                 }
             }
         }
-        // 分类与第一阶段可用性
+        // 分类与可用性：视频（libVLC）、场景/网页（WebView2 + WebWallGL）可直接作为背景。
         if (e.type == "video") {
             const std::string ext = extOf(e.entryFile);
             const fs::path videoPath = projectDir / utf8ToWideLocal(e.entryFile);
@@ -272,16 +273,36 @@ void scanProjectDirectory(const fs::path& root, const std::string& source,
                 e.hint.clear();
             }
         } else if (e.type == "scene") {
-            e.hint = "Scene 场景壁纸：需要 WebView2 + WebWallGL 实时渲染（第二阶段）";
+            const bool hasPkg = isRegularFile(projectDir / L"scene.pkg");
+            const bool hasJson = isRegularFile(projectDir / L"scene.json");
+            bool hasEntry = false;
+            if (!e.entryFile.empty() && e.entryFile != "scene.json" && e.entryFile != "scene.pkg") {
+                hasEntry = isRegularFile(projectDir / utf8ToWideLocal(e.entryFile));
+            }
+            if (hasPkg || hasJson || hasEntry) {
+                e.playable = true;
+                e.hint.clear();
+            } else {
+                e.hint = "场景工程缺少 scene.pkg / scene.json，无法作为背景";
+            }
         } else if (e.type == "web") {
-            e.hint = "Web 网页壁纸：需要 WebView2 + WebWallGL 实时渲染（第二阶段）";
+            std::string entry = e.entryFile;
+            if (entry.empty()) entry = "index.html";
+            const fs::path entryPath = projectDir / utf8ToWideLocal(entry);
+            if (!isRegularFile(entryPath)) {
+                e.hint = "网页入口文件不存在：" + entry;
+            } else {
+                e.entryFile = entry;
+                e.playable = true;
+                e.hint.clear();
+            }
         } else if (e.type == "preset") {
-            e.hint = dependency.empty() ? "preset 预设壁纸：第一阶段暂不支持"
+            e.hint = dependency.empty() ? "preset 预设壁纸：暂不支持独立使用"
                                         : "依赖型预设（依赖壁纸 " + dependency + "），不能独立作为背景";
         } else if (e.type == "picture" || e.type == "image") {
-            e.hint = "Picture 图片壁纸：本机没有样本，第一阶段暂未启用";
+            e.hint = "Picture 图片壁纸：暂未启用";
         } else {
-            e.hint = "类型 " + e.type + " 第一阶段暂不支持";
+            e.hint = "类型 " + e.type + " 暂不支持";
         }
         seen.insert(e.projectDir);
         out.push_back(std::move(e));
@@ -401,8 +422,21 @@ struct VideoState {
     int texH = 0;
     std::atomic<int> targetW{1280};
     std::atomic<int> targetH{800};
+    int requestedW = 1280;
+    int requestedH = 800;
+    std::string performance = "balanced";  // saver / balanced / high
+    int uploadIntervalMs = 28;
+    GLuint prevTexture = 0;
+    int prevTexW = 0;
+    int prevTexH = 0;
+    uint64_t fadeStartTick = 0;
+    bool needNewTexture = false;
+    uint64_t lastCacheSaveTick = 0;
     int capW = 0;
     int capH = 0;
+    int pendingW = 0;          // 待生效的目标分辨率（窗口拖动时做 250ms 防抖）
+    int pendingH = 0;
+    uint64_t pendingSince = 0;
     std::string path;
     bool failed = false;
     bool suspended = false;
@@ -452,7 +486,7 @@ unsigned vmemFormat(void** opaque, char* chroma, unsigned* width, unsigned* heig
     unsigned w = *width;
     unsigned h = *height;
     if (w == 0 || h == 0 || w > 8192 || h > 8192) return 0;
-    // 背景输出上限随显示尺寸分档（窗口 1280×800；中窗口 1600×900；全屏/沉浸式 1920×1080）。
+    // 背景解码上限按当前渲染区域自适应（窗口/全屏各自覆盖，最高 3840×2160；详见 WeWallpaperSetTargetSize）。
     const unsigned maxW = (unsigned)std::max(320, st->targetW.load());
     const unsigned maxH = (unsigned)std::max(240, st->targetH.load());
     if (w > maxW || h > maxH) {
@@ -566,6 +600,15 @@ void stopVideo(VideoState& st) {
         st.uploadedSeq = 0;
     }
     st.scratch.clear();
+    if (st.prevTexture != 0) {
+        GLuint prev = st.prevTexture;
+        glDeleteTextures(1, &prev);
+        st.prevTexture = 0;
+        st.prevTexW = 0;
+        st.prevTexH = 0;
+        st.fadeStartTick = 0;
+    }
+    st.needNewTexture = (st.texture != 0);
     st.path.clear();
     st.failed = false;
     st.selfPaused = false;
@@ -573,6 +616,9 @@ void stopVideo(VideoState& st) {
     st.lastUploadTick = 0;
     st.capW = 0;
     st.capH = 0;
+    st.pendingW = 0;
+    st.pendingH = 0;
+    st.pendingSince = 0;
 }
 
 bool startVideo(VideoState& st, const WeWallpaperEntry& entry) {
@@ -655,6 +701,7 @@ const std::vector<WeWallpaperEntry>& WeWallpapers(bool refresh) {
     static bool scanned = false;
     std::vector<WeWallpaperEntry>& cache = wallpaperCache();
     if (!scanned || refresh) {
+        const uint64_t scanStart = GetTickCount64();
         cache = scanAllWallpapers();
         scanned = true;
         int videos = 0, scenes = 0, webs = 0, presets = 0, other = 0;
@@ -669,7 +716,8 @@ const std::vector<WeWallpaperEntry>& WeWallpapers(bool refresh) {
                                          " 个（视频 " + std::to_string(videos) + "，场景 " +
                                          std::to_string(scenes) + "，网页 " + std::to_string(webs) +
                                          "，预设 " + std::to_string(presets) + "，其他 " +
-                                         std::to_string(other) + "）");
+                                         std::to_string(other) + "，耗时 " +
+                                         std::to_string(GetTickCount64() - scanStart) + " ms）");
     }
     return cache;
 }
@@ -695,17 +743,60 @@ ImTextureID WeWallpaperTexture(const std::string& wantedProjectDir, int* outWidt
         }
         return 0;
     }
-    if (st.path == wantedProjectDir && st.failed) return 0;
-    if (st.player != nullptr && (st.capW != st.targetW.load() || st.capH != st.targetH.load())) {
-        // 进入沉浸式/全屏或放大窗口：以新的分辨率上限重新起播，避免低分辨率放大发糊。
-        AppLog::info("WeWallpaper", "显示尺寸变化，按 " + std::to_string(st.targetW.load()) + "x" +
-                                         std::to_string(st.targetH.load()) + " 上限重开视频壁纸");
-        stopVideo(st);
+    const std::string cacheKey = "video|" + wantedProjectDir + "|" + entry->entryFile;
+    auto returnHeld = [&]() -> ImTextureID {
+        if (st.texture == 0) return 0;
+        if (outWidth != nullptr) *outWidth = st.texW;
+        if (outHeight != nullptr) *outHeight = st.texH;
+        return (ImTextureID)(intptr_t)st.texture;
+    };
+    if (st.texture == 0 && wglGetCurrentContext() != nullptr) {
+        std::vector<unsigned char> cached;
+        int cw = 0, ch = 0;
+        if (WallpaperLastFrameLoad(cacheKey, &cached, &cw, &ch)) {
+            GLuint tex = 0;
+            glGenTextures(1, &tex);
+            glBindTexture(GL_TEXTURE_2D, tex);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB8, cw, ch, 0, GL_RGB, GL_UNSIGNED_BYTE, cached.data());
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+            st.texture = tex;
+            st.texW = cw;
+            st.texH = ch;
+            st.needNewTexture = true;
+            AppLog::info("WeWallpaper", "已载入上次视频画面 " + std::to_string(cw) + "x" + std::to_string(ch) + " 作为启动占位");
+        }
+    }
+    if (st.path == wantedProjectDir && st.failed) return returnHeld();
+    {
+        const int tw = st.targetW.load();
+        const int th = st.targetH.load();
+        if (st.player != nullptr && (st.capW != tw || st.capH != th)) {
+            // 进入沉浸式/全屏或改变窗口大小：按新的分辨率上限重开视频，避免低分辨率放大发糊。
+            // 窗口拖动会逐帧改变目标尺寸，做 250ms 防抖，避免连续重启解码。
+            if (st.pendingW != tw || st.pendingH != th) {
+                st.pendingW = tw;
+                st.pendingH = th;
+                st.pendingSince = GetTickCount64();
+            } else if (GetTickCount64() - st.pendingSince >= 250) {
+                AppLog::info("WeWallpaper", "显示尺寸变化，按 " + std::to_string(tw) + "x" +
+                                                 std::to_string(th) + " 上限重开视频壁纸");
+                stopVideo(st);
+            }
+        } else if (st.pendingW != 0 || st.pendingH != 0) {
+            st.pendingW = 0;
+            st.pendingH = 0;
+            st.pendingSince = 0;
+        }
     }
     if (st.path != wantedProjectDir || (st.player == nullptr && !st.failed)) {
-        if (!startVideo(st, *entry)) return 0;
+        if (!startVideo(st, *entry)) return returnHeld();
     }
-    if (st.player == nullptr || st.failed) return 0;
+    if (st.player == nullptr || st.failed) return returnHeld();
     int w = 0;
     int h = 0;
     bool hasNewFrame = false;
@@ -714,7 +805,8 @@ ImTextureID WeWallpaperTexture(const std::string& wantedProjectDir, int* outWidt
         std::lock_guard<std::mutex> lock(st.mutex);
         seq = st.frameSeq;
         const uint64_t nowTick = GetTickCount64();
-        const bool uploadDue = st.lastUploadTick == 0 || nowTick - st.lastUploadTick >= 28;  // 约 30fps 上限
+        const bool uploadDue = st.lastUploadTick == 0 ||
+                               nowTick - st.lastUploadTick >= (uint64_t)st.uploadIntervalMs;
         if (seq != 0 && seq != st.uploadedSeq && uploadDue) {
             w = st.frontW;
             h = st.frontH;
@@ -739,7 +831,7 @@ ImTextureID WeWallpaperTexture(const std::string& wantedProjectDir, int* outWidt
             p[2] = b;
             p[3] = 255;
         }
-        if (st.texture == 0) {
+        if (st.texture == 0 || st.needNewTexture) {
             GLuint texture = 0;
             glGenTextures(1, &texture);
             glBindTexture(GL_TEXTURE_2D, texture);
@@ -747,19 +839,46 @@ ImTextureID WeWallpaperTexture(const std::string& wantedProjectDir, int* outWidt
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-            st.texture = texture;
-            st.texW = 0;
-            st.texH = 0;
-        }
-        glBindTexture(GL_TEXTURE_2D, st.texture);
-        if (w != st.texW || h != st.texH) {
             glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+            if (st.prevTexture != 0) {
+                GLuint prev = st.prevTexture;
+                glDeleteTextures(1, &prev);
+                st.prevTexture = 0;
+            }
+            if (st.texture != 0) {
+                st.prevTexture = st.texture;
+                st.prevTexW = st.texW;
+                st.prevTexH = st.texH;
+                st.fadeStartTick = GetTickCount64();
+            }
+            st.texture = texture;
             st.texW = w;
             st.texH = h;
+            st.needNewTexture = false;
             AppLog::info("WeWallpaper", "视频壁纸出画：" + std::to_string(w) + "x" + std::to_string(h) +
-                                            " " + entry->title);
+                                            " " + entry->title + "，档位 " + st.performance);
         } else {
-            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+            glBindTexture(GL_TEXTURE_2D, st.texture);
+            if (w != st.texW || h != st.texH) {
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+                st.texW = w;
+                st.texH = h;
+                AppLog::info("WeWallpaper", "视频壁纸出画：" + std::to_string(w) + "x" + std::to_string(h) +
+                                                " " + entry->title + "，档位 " + st.performance);
+            } else {
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+            }
+        }
+        const uint64_t saveNow = GetTickCount64();
+        if (st.lastCacheSaveTick == 0 || saveNow - st.lastCacheSaveTick >= 8000) {
+            st.lastCacheSaveTick = saveNow;
+            std::vector<unsigned char> rgb((size_t)w * (size_t)h * 3);
+            for (size_t i = 0; i < (size_t)w * (size_t)h; ++i) {
+                rgb[i * 3 + 0] = pixels[i * 4 + 0];
+                rgb[i * 3 + 1] = pixels[i * 4 + 1];
+                rgb[i * 3 + 2] = pixels[i * 4 + 2];
+            }
+            WallpaperLastFrameSaveAsync(cacheKey, rgb.data(), w, h);
         }
     }
     if (seq == 0) {
@@ -768,29 +887,92 @@ ImTextureID WeWallpaperTexture(const std::string& wantedProjectDir, int* outWidt
             stopVideo(st);
             st.path = wantedProjectDir;
             st.failed = true;
-            return 0;
+            return returnHeld();
         }
-        return 0;
+        return returnHeld();
     }
     if (outWidth != nullptr) *outWidth = st.texW;
     if (outHeight != nullptr) *outHeight = st.texH;
     return (ImTextureID)(intptr_t)st.texture;
 }
 
-void WeWallpaperSetTargetSize(int width, int height) {
-    VideoState& st = videoState();
-    const int maxDim = std::max(width, height);
-    int tw = 1280;
-    int th = 800;
-    if (maxDim >= 1800) {
-        tw = 1920;
-        th = 1080;
-    } else if (maxDim >= 1400) {
-        tw = 1600;
-        th = 900;
+void recomputeVideoTarget(VideoState& st) {
+    int w = std::max(1, st.requestedW);
+    int h = std::max(1, st.requestedH);
+    // 高清档：窗口态也至少按屏幕原生像素解码（高配独显可选，增加 CPU/GPU 换取更细腻画面）。
+    if (st.performance == "high") {
+        w = std::max(w, std::max(1, GetSystemMetrics(SM_CXSCREEN)));
+        h = std::max(h, std::max(1, GetSystemMetrics(SM_CYSCREEN)));
+    }
+    // 按当前渲染区域的 cover 需求给视频解码上限：一段 16:9 视频在任何宽高比区域铺满时，
+    // 至少需要 max(w, h*16/9) × max(h, w*9/16) 像素才能做到 1 纹理像素 ≥ 1 显示像素。
+    const double needW = std::max((double)w, (double)h * 16.0 / 9.0);
+    const double needH = std::max((double)h, (double)w * 9.0 / 16.0);
+    int tw = (int)std::ceil(needW / 128.0 - 1e-6) * 128;
+    int th = (int)std::ceil(needH / 128.0 - 1e-6) * 128;
+    if (st.performance == "saver") {
+        tw = (int)std::ceil((double)tw * 0.7 / 128.0 - 1e-6) * 128;
+        th = (int)std::ceil((double)th * 0.7 / 128.0 - 1e-6) * 128;
+        tw = std::clamp(tw, 960, 3840);
+        th = std::clamp(th, 540, 2160);
+    } else {
+        tw = std::clamp(tw, 1280, 3840);
+        th = std::clamp(th, 720, 2160);
     }
     st.targetW.store(tw);
     st.targetH.store(th);
+}
+
+void WeWallpaperSetTargetSize(int width, int height) {
+    VideoState& st = videoState();
+    st.requestedW = std::max(1, width);
+    st.requestedH = std::max(1, height);
+    recomputeVideoTarget(st);
+}
+
+void WeWallpaperSetPerformance(const std::string& profile) {
+    VideoState& st = videoState();
+    const std::string p = (profile == "saver" || profile == "high") ? profile : "balanced";
+    if (p == st.performance) return;
+    st.performance = p;
+    st.uploadIntervalMs = (p == "saver") ? 40 : 28;
+    recomputeVideoTarget(st);
+}
+
+void WeWallpaperSetForeground(bool foreground) {
+    (void)foreground;  // 视频解码由 libVLC 驱动；失焦降帧只作用于场景/网页抓帧
+}
+
+ImTextureID WeWallpaperPreviousTexture(int* outWidth, int* outHeight, float* alpha) {
+    if (outWidth != nullptr) *outWidth = 0;
+    if (outHeight != nullptr) *outHeight = 0;
+    if (alpha != nullptr) *alpha = 1.0f;
+    VideoState& st = videoState();
+    if (st.prevTexture == 0) return 0;
+    const double t = (double)(GetTickCount64() - st.fadeStartTick) / 280.0;
+    if (t >= 1.0) {
+        GLuint prev = st.prevTexture;
+        glDeleteTextures(1, &prev);
+        st.prevTexture = 0;
+        st.prevTexW = 0;
+        st.prevTexH = 0;
+        st.fadeStartTick = 0;
+        return 0;
+    }
+    if (alpha != nullptr) *alpha = (float)t;
+    if (outWidth != nullptr) *outWidth = st.prevTexW;
+    if (outHeight != nullptr) *outHeight = st.prevTexH;
+    return (ImTextureID)(intptr_t)st.prevTexture;
+}
+
+ImTextureID WeWallpaperLastTexture(int* outWidth, int* outHeight) {
+    VideoState& st = videoState();
+    if (outWidth != nullptr) *outWidth = 0;
+    if (outHeight != nullptr) *outHeight = 0;
+    if (st.texture == 0) return 0;
+    if (outWidth != nullptr) *outWidth = st.texW;
+    if (outHeight != nullptr) *outHeight = st.texH;
+    return (ImTextureID)(intptr_t)st.texture;
 }
 
 void WeWallpaperSetSuspended(bool suspended) {
@@ -811,6 +993,11 @@ void WeWallpaperSetSuspended(bool suspended) {
 void WeWallpaperShutdown() {
     VideoState& st = videoState();
     stopVideo(st);
+    if (st.prevTexture != 0) {
+        GLuint prev = st.prevTexture;
+        glDeleteTextures(1, &prev);
+        st.prevTexture = 0;
+    }
     if (st.texture != 0) {
         GLuint texture = st.texture;
         glDeleteTextures(1, &texture);

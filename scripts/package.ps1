@@ -78,6 +78,19 @@ $iconFont = Join-Path $buildDir 'assets\MaterialIcons-Regular.ttf'
 if (-not (Test-Path $iconFont)) { $iconFont = Join-Path $root 'third_party\icons\MaterialIcons-Regular.ttf' }
 Copy-Item $iconFont (Join-Path $assetsStage 'MaterialIcons-Regular.ttf') -Force
 
+# Wallpaper Engine Scene/Web 壁纸运行时（WebView2 + WebWallGL）：Loader 与页面资源随安装包分发
+$wvLoader = Join-Path $buildDir 'WebView2Loader.dll'
+if (-not (Test-Path $wvLoader)) { $wvLoader = Join-Path $root 'third_party\webview2\x64\WebView2Loader.dll' }
+if (-not (Test-Path $wvLoader)) { throw 'missing WebView2Loader.dll for WE Scene/Web wallpapers' }
+Copy-Item $wvLoader (Join-Path $stage 'WebView2Loader.dll') -Force
+$wwStage = Join-Path $assetsStage 'webwallgl'
+New-Item -ItemType Directory -Force -Path $wwStage | Out-Null
+foreach ($wwFile in @('index.html', 'webwallgl.global.min.js', 'LICENSE')) {
+    $wwSrc = Join-Path $root ('third_party\webwallgl\' + $wwFile)
+    if (-not (Test-Path $wwSrc)) { throw ('missing WebWallGL asset: ' + $wwSrc) }
+    Copy-Item $wwSrc (Join-Path $wwStage $wwFile) -Force
+}
+
 Write-Host '[3/7] Copying bundled VLC core'
 $vlcCandidates = @(
     (Join-Path $repoParent 'source\desktop\build\portable\bilimusic\vlc'),
@@ -111,6 +124,7 @@ Write-Host ('  VLC: {0} files, {1} MB' -f $vlcFiles.Count, $vlcMb)
 
 foreach ($need in @('bilimusic.exe', 'bilimusic.ico', 'bilimusic.bat', 'readme.txt',
         'assets\MaterialIcons-Regular.ttf', 'vlc\libvlc.dll', 'vlc\plugins',
+        'WebView2Loader.dll', 'assets\webwallgl\index.html', 'assets\webwallgl\webwallgl.global.min.js',
         'gamevoice\vbcable\VBCABLE_Setup_x64.exe', 'gamevoice\vbcable\readme.txt')) {
     if (-not (Test-Path (Join-Path $stage $need))) { throw ('staged package is missing ' + $need) }
 }

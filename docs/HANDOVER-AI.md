@@ -1,6 +1,6 @@
 # bilimusic · C++ 桌面版 —— AI 交接文档
 
-> 生成时间：2026-11-08 ｜ 当前版本：**v1.3.0**
+> 生成时间：2026-11-08 ｜ 当前版本：**v1.3.1**
 > 交接范围：F:/BiliMusic 下的 cpp/（主用，本机日常播放器）与 source/（Kotlin/Compose 桌面 + Android，参考实现）
 > **长期总纲（项目结构 / 约定 / 发布流程 / 历史 / 待办）：`docs/PROJECT-MASTER.md`；新 agent 入口：`AGENTS.md`**
 > 姊妹文档：source/HANDOVER.md（Kotlin/Android 旧稿 2026-11-05，部分已过时，以 PROJECT-MASTER 为准）
@@ -463,3 +463,16 @@ sourceType 语义：FAV（收藏夹）/ TOVIEW（稍后再看）/ UPLOAD（UP主
 - **背景与清晰度**：WeWallpaper.* 本机 WE 壁纸扫描（视频 28 / 场景 100 / 网页 15 / 预设 7，共 150）；libVLC vmem 视频背景静音循环，显示尺寸联动 1280×800 / 1600×900 / 1920×1080 三档上限并重启解码；WebSceneWallpaper.* 为环境变量 BILIMUSIC_WE_SCENE_PROTO 开启的 WebView2 + WebWallGL Scene 原型（原型依赖只复制到 build，不进安装包/设置）。
 - **同批功能**：本地音质胶囊、本地音乐扫描、单曲剪贴板识别、倍速/保持音调、整首缓存/下载、游戏内放歌（VB-CABLE 官方包随安装包分发）、歌单导入（收藏夹/UP主/合集/链接/分享码）、拖动排序与撤销等。
 - 版本 1.2.2 → 1.3.0；发版产物 build/dist/bilimusic-cpp-setup.exe 与 bilimusic-cpp-portable-win64.zip。
+
+---
+
+## 19. 2027-01-02 C++ v1.3.1：场景/网页壁纸接入、性能优化、无缝切换与标题滚动
+
+- **场景 / 网页壁纸**：WebSceneWallpaper.* 正式接入本机 WE Scene / Web 壁纸（WebView2 + WebWallGL，页面 URL 带 profile 参数）；窗口态按实际窗口像素、全屏/大窗口按主显示器原生分辨率（最高 3840×2160，JPEG q82，约 30fps）离屏抓帧；宿主窗口始终位于屏幕外，隐藏/最小化暂停、失焦降帧。index.html 按 profile 设置 fps / renderDpr / quality。打包包含 WebView2Loader.dll 与 assets/webwallgl/*。
+- **视频壁纸自适应解码**：WeWallpaper.* 按渲染区 cover 需求以 128 步进选择解码上限（最大 3840×2160，250ms 防抖），不再固定 1080p 封顶。
+- **性能优化**：VLC 后台初始化 + 启动画面、壁纸库预览后台 152×84 缩略图、场景 JPEG 异步解码（独立线程 + RGB 免拷贝）、主循环前台 60fps / 失焦 30fps、壁纸失焦降帧。4K 场景同条件实测整进程树 CPU 约 2.56 → 1.31 核（−49%），私有内存约 1956 → 1113 MB。
+- **无缝壁纸**：场景/视频保留上一帧并在新首帧后约 280ms 淡入；启动使用 .bilimusic/cache/wallpaper-last.bin 缓存占位（RGB，最大宽 1600），无缓存用预览缩略图；跨类型切换用上一模块保留帧占位（硬切）。
+- **WE 性能档位**：ui.we_performance = saver / balanced（默认）/ high；设置与背景面板可选，切换后重载当前壁纸。场景抓帧 saver 约 70% 分辨率、24fps、renderDpr 0.75、低后处理；balanced 窗口像素 / 全屏原生、30fps、medium；high 始终屏幕原生、30fps、high。视频同步按档位调整目标尺寸与上传帧率。
+- **沉浸式标题**：封面在左侧与居中布局均以封面中心为轴居中；长标题单向向左循环滚动（ui.title_marquee，默认开；主设置与沉浸设置可开关；开头停 1.2s，周期 = 标题全宽 + 72px）；短标题居中静止、关闭时居中省略。
+- **窗口**：main.cpp 设 GLFW_AUTO_ICONIFY=false，修复全屏失焦被 GLFW 自动最小化。
+- 版本 1.3.0 → 1.3.1；发版产物 build/dist/bilimusic-cpp-setup.exe 与 bilimusic-cpp-portable-win64.zip；Android 未改。
